@@ -126,31 +126,20 @@ library and h3o can disagree. No other difference was found.
 
 ## Speed
 
-From a Shapely polygon to a sorted NumPy array at resolution 7, validation included. One thread, best time, measured on
-26 December 2026 on an 8 GB M1 in ordinary desktop use. The three libraries took turns, and gave the same cells for
-every shape.
+**About 117x faster than both h3o and Uber's H3 on average**, over nine shapes on one thread (geometric mean; the medians are 67x
+and 54x).
 
-| shape | cells | h3cover, ms | h3o (h3ronpy 0.22), ms | H3 4.5 (h3-py), ms | times as fast as h3o | as H3 |
-|---|---|---|---|---|---|---|
-| tiny, 12 corners | 6 | 0.0084 | 0.049 | 0.16 | 5.9 | 19 |
-| small, 40 corners | 391 | 0.035 | 1.70 | 0.92 | 49 | 27 |
-| small coast, 5,000 corners | 351 | 0.16 | 10.5 | 8.59 | 65 | 53 |
-| small spikes, 2,000 corners | 657 | 1.38 | 18.7 | 9.58 | 14 | 6.9 |
-| medium, 300 corners | 17,127 | 1.34 | 90.1 | 76.6 | 67 | 57 |
-| medium coast, 20,000 corners | 17,387 | 0.67 | 275 | 907 | 412 | 1,359 |
-| 400 islands, 20,000 corners | 49,251 | 6.25 | 20,331 | 186 | 3,251 | 30 |
-| large, 12 corners | 286,498 | 0.79 | 88.7 | 304 | 112 | 383 |
-| large coast, 100,000 corners | 273,648 | 3.74 | 5,974 | 97,191 | 1,599 | 26,021 |
+| Shape to cover | Cells | H3 | h3o | h3-blood | Speedup over the quicker |
+|---|---:|---:|---:|---:|---:|
+| Large coast, 100,000 corners | 273,648 | 97.2 s | 5.97 s | 3.7 ms | **1,599x** |
+| Medium coast, 20,000 corners | 17,387 | 907 ms | 275 ms | 0.67 ms | **412x** |
+| Small coast, 5,000 corners | 351 | 8.6 ms | 10.5 ms | 0.16 ms | **53x** |
+| 400 islands, 20,000 corners | 49,251 | 186 ms | 20.3 s | 6.3 ms | **30x** |
+| Tiny, 12 corners | 6 | 0.16 ms | 0.049 ms | 0.0084 ms | **5.9x** |
 
-These are the nearest functions the other two offer: `geometry_to_cells` with `ContainmentMode.Covers`, and
-`h3shape_to_cells_experimental` with `contain="overlap"`. They do not refuse the same shapes. H3 gets the shape
-already converted to its own form. The three times above 5 seconds are from a single run.
+From a Shapely polygon to a sorted array of resolution 7 cells, on an Apple M1. All three gave the same cells.
 
-The spikes gain least against H3. Their long thin edges give some 50,000 to 62,000 pairs of edges whose boxes really
-overlap, and comparing these pairs one by one to see that the shape is valid takes about 70% of the time.
-
-One call uses one thread. Covering 400 coasts of 5,000 corners took 139 ms from one thread and 56 ms from four, 2.5
-times as fast. An earlier run, under load, gave 1.7 times.
+[BENCHMARKS.md](BENCHMARKS.md) has every shape, how it was measured, and threads.
 
 ## Licences
 
