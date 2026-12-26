@@ -21,7 +21,7 @@ boundaries, parents and disks).
 
 ## Build and test
 
-You need Blood 0.0.23 and, for the Python side, [uv](https://docs.astral.sh/uv/). The library itself has no
+You need Blood 0.0.24 and, for the Python side, [uv](https://docs.astral.sh/uv/). The library itself has no
 dependencies, not even the system's mathematics library.
 
 ```sh

@@ -1,1 +1,1 @@
-Workspace { members: ["h3cover"], toolchain: "0.0.23" }
+Workspace { members: ["h3cover"], toolchain: "0.0.24" }

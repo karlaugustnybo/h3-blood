@@ -25,7 +25,7 @@ jobs:
       # Keep the version equal to the one in workspace.blood.
       - name: Install Blood
         env:
-          BLOOD_VERSION: 0.0.23
+          BLOOD_VERSION: 0.0.24
           GH_TOKEN: ${{ github.token }}
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
