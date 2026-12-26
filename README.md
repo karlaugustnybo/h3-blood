@@ -19,6 +19,12 @@ This is an independent project. It is not affiliated with or endorsed by Uber or
 covers only a small part of H3: coverage, and what is needed to check it (cells at points, centres,
 boundaries, parents and disks).
 
+## Download
+
+[Releases](https://github.com/karlaugustnybo/h3-blood/releases) have the built library for macOS arm64, Linux x86-64 and Linux
+arm64, with the C header and the Python wrapper, which finds the library by itself. macOS blocks libraries that a browser
+downloaded; `xattr -dr com.apple.quarantine <folder>` lets this one through.
+
 ## Build and test
 
 You need Blood 0.0.24 and, for the Python side, [uv](https://docs.astral.sh/uv/). The library itself has no

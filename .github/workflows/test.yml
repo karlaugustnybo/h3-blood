@@ -44,3 +44,39 @@ jobs:
       - run: uv run --no-project --python 3.13 --with-requirements python/requirements.txt python python/fit_maths.py
       - run: uv run --no-project --python 3.13 --with-requirements python/requirements.txt python python/check.py
       - run: uv run --no-project --python 3.13 --with-requirements python/requirements.txt python python/bench.py --threads 4
+      # A tag v* gets a draft release with the libraries that passed everything above.
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          name="h3-blood-${GITHUB_REF_NAME#v}-$(echo "$RUNNER_OS-$RUNNER_ARCH" | tr '[:upper:]' '[:lower:]')"
+          mkdir -p "dist/$name/bin" "dist/$name/include" "dist/$name/python" "dist/$name/licenses/blood"
+          cp bin/${{ matrix.library }} "dist/$name/bin/"
+          cp include/*.h "dist/$name/include/"
+          cp python/h3cover.py "dist/$name/python/"
+          cp README.md LICENSE NOTICE "dist/$name/"
+          # Blood's runtime is in the library, so its licences go along.
+          toolchain="$HOME/.blood/toolchains/v0.0.24"
+          cp "$toolchain/LICENSE" "$toolchain/THIRD-PARTY-NOTICES.md" "$toolchain/UNICODE-LICENSE.txt" "dist/$name/licenses/blood/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ runner.os }}-${{ runner.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$GITHUB_REF_NAME" dist/*.tar.gz
+        env:
+          GH_TOKEN: ${{ github.token }}
