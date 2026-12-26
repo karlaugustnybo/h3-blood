@@ -109,13 +109,7 @@ less than 1e-12 + 5e-14 / cos(latitude) degrees. That is about a ten-millionth o
 bound, and the largest difference it finds is about a quarter of it.
 
 So for a shape that comes closer than that to a corner or side of a cell without clearly crossing it, this
-library and h3o can disagree. No other difference was found. An earlier version of this library copied the arithmetic
-of h3o bit for bit. Against it:
-
-- 0 of 1,180,470 cells changed for the shapes of the benchmark, random shapes and large shapes.
-- For shapes built to touch cells exactly at corners, 2,214 of about 8,706 cells changed when they were built on
-  the corners of h3o, and 2,505 of about 10,518 on the corners of this library. Every changed cell lies within
-  1.1e-10 degrees of merely touching.
+library and h3o can disagree. No other difference was found.
 
 ## What the checks compare
 
@@ -152,23 +146,8 @@ These are the nearest functions the other two offer: `geometry_to_cells` with `C
 `h3shape_to_cells_experimental` with `contain="overlap"`. They do not refuse the same shapes. H3 gets the shape
 already converted to its own form. The three times above 5 seconds are from a single run.
 
-Against the first version of this library, measured the same way in a run of its own:
-
-| shape | first version, ms | now, ms | times as fast |
-|---|---|---|---|
-| tiny, 12 corners | 0.104 | 0.0092 | 11.3 |
-| small, 40 corners | 0.501 | 0.037 | 13.6 |
-| small coast, 5,000 corners | 2.7 | 0.16 | 16.5 |
-| small spikes, 2,000 corners | 7.8 | 1.6 | 5.0 |
-| medium, 300 corners | 15.8 | 1.5 | 10.8 |
-| medium coast, 20,000 corners | 13.6 | 0.67 | 20.2 |
-| 400 islands, 20,000 corners | 63.5 | 6.2 | 10.3 |
-| large, 12 corners | 8.6 | 0.81 | 10.6 |
-| large coast, 100,000 corners | 74 | 3.8 | 19.5 |
-
-No row got slower. The spikes gained least. Their long thin edges give some 50,000 to 62,000 pairs of edges whose
-boxes really overlap, and comparing these pairs one by one to see that the shape is valid takes about 70% of the
-time. A sweep over all edges could bring an estimated 8 times instead of 5, for much more code.
+The spikes gain least against H3. Their long thin edges give some 50,000 to 62,000 pairs of edges whose boxes really
+overlap, and comparing these pairs one by one to see that the shape is valid takes about 70% of the time.
 
 One call uses one thread. Covering 400 coasts of 5,000 corners took 139 ms from one thread and 56 ms from four, 2.5
 times as fast. An earlier run, under load, gave 1.7 times.
