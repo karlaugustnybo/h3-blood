@@ -28,7 +28,7 @@ dependencies, not even the system's mathematics library.
 blood check && blood test && blood lint
 
 # macOS; on Linux, name it bin/libh3cover.so
-blood build h3cover --emit cdylib --lto thin --emit-header include/h3cover.h -o bin/libh3cover.dylib
+blood build h3cover --emit cdylib --lto full --emit-header include/h3cover.h -o bin/libh3cover.dylib
 
 uv run --no-project --with-requirements python/requirements.txt python python/check.py
 uv run --no-project --with-requirements python/requirements.txt python python/bench.py --references --threads 4

@@ -38,7 +38,7 @@ jobs:
       - run: blood check
       - run: blood test
       - run: blood lint
-      - run: blood build h3cover --emit cdylib --lto thin --emit-header include/h3cover.h -o bin/${{ matrix.library }}
+      - run: blood build h3cover --emit cdylib --lto full --emit-header include/h3cover.h -o bin/${{ matrix.library }}
       - name: The committed header is current
         run: git diff --exit-code include
       - run: uv run --no-project --python 3.13 --with-requirements python/requirements.txt python python/fit_maths.py
