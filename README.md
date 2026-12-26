@@ -42,13 +42,13 @@ platform from `bin/`, or the one that `H3COVER_LIBRARY` names.
 | platform | status |
 |---|---|
 | macOS, Apple silicon | all tests and checks run |
-| Linux, arm64 | all tests and checks run, in a container |
-| Linux, x86-64 | cross-built; all of `check.py` run, but only under the emulator QEMU, not on real hardware |
+| Linux, arm64 | all tests and checks run |
+| Linux, x86-64 | all tests and checks run |
 | Windows, Macs with Intel | not supported |
 
 The same input gives the same bits on all three. `check.py` holds a checksum of cells, centres, corners,
 coverages and refusals to prove it. The workflow in `.github/workflows` runs everything on real machines of
-all three kinds, but has not run yet.
+all three kinds on every push.
 
 **Docker on a Mac:** x86-64 containers there may run under Apple's Rosetta, which translates part of this
 library wrongly: in one place, 1 - 0 comes out as 0. Valid shapes with level or upright edges are then refused
@@ -132,21 +132,21 @@ of h3o bit for bit. Against it:
 
 ## Speed
 
-From a Shapely polygon to a sorted NumPy array at resolution 7, validation included. One thread, best time, on an
-8 GB M1 where another job kept about one core busy. The three libraries took turns, and gave the same cells for
+From a Shapely polygon to a sorted NumPy array at resolution 7, validation included. One thread, best time, measured on
+26 December 2026 on an 8 GB M1 in ordinary desktop use. The three libraries took turns, and gave the same cells for
 every shape.
 
-| shape | cells | h3cover, ms | h3o (h3ronpy 0.22), ms | H3 4.5 (h3-py), ms |
-|---|---|---|---|---|
-| tiny, 12 corners | 6 | 0.0085 | 0.050 | 0.16 |
-| small, 40 corners | 391 | 0.035 | 1.71 | 0.94 |
-| small coast, 5,000 corners | 351 | 0.16 | 10.7 | 8.7 |
-| small spikes, 2,000 corners | 657 | 1.38 | 18.0 | 9.3 |
-| medium, 300 corners | 17,127 | 1.29 | 85.7 | 73.4 |
-| medium coast, 20,000 corners | 17,387 | 0.66 | 272 | 884 |
-| 400 islands, 20,000 corners | 49,251 | 6.24 | 19,690 | 179 |
-| large, 12 corners | 286,498 | 0.81 | 91.6 | 316 |
-| large coast, 100,000 corners | 273,648 | 3.71 | 5,587 | 98,050 |
+| shape | cells | h3cover, ms | h3o (h3ronpy 0.22), ms | H3 4.5 (h3-py), ms | times as fast as h3o | as H3 |
+|---|---|---|---|---|---|---|
+| tiny, 12 corners | 6 | 0.0084 | 0.049 | 0.16 | 5.9 | 19 |
+| small, 40 corners | 391 | 0.035 | 1.70 | 0.92 | 49 | 27 |
+| small coast, 5,000 corners | 351 | 0.16 | 10.5 | 8.59 | 65 | 53 |
+| small spikes, 2,000 corners | 657 | 1.38 | 18.7 | 9.58 | 14 | 6.9 |
+| medium, 300 corners | 17,127 | 1.34 | 90.1 | 76.6 | 67 | 57 |
+| medium coast, 20,000 corners | 17,387 | 0.67 | 275 | 907 | 412 | 1,359 |
+| 400 islands, 20,000 corners | 49,251 | 6.25 | 20,331 | 186 | 3,251 | 30 |
+| large, 12 corners | 286,498 | 0.79 | 88.7 | 304 | 112 | 383 |
+| large coast, 100,000 corners | 273,648 | 3.74 | 5,974 | 97,191 | 1,599 | 26,021 |
 
 These are the nearest functions the other two offer: `geometry_to_cells` with `ContainmentMode.Covers`, and
 `h3shape_to_cells_experimental` with `contain="overlap"`. They do not refuse the same shapes. H3 gets the shape
@@ -170,8 +170,8 @@ No row got slower. The spikes gained least. Their long thin edges give some 50,0
 boxes really overlap, and comparing these pairs one by one to see that the shape is valid takes about 70% of the
 time. A sweep over all edges could bring an estimated 8 times instead of 5, for much more code.
 
-One call uses one thread. Covering 400 coasts of 5,000 corners took 138 ms from one thread and 55 ms from four, 2.5
-times as fast. Another run, also under load, gave 1.7 times.
+One call uses one thread. Covering 400 coasts of 5,000 corners took 139 ms from one thread and 56 ms from four, 2.5
+times as fast. An earlier run, under load, gave 1.7 times.
 
 ## Licences
 
