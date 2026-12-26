@@ -1,0 +1,164 @@
+// An index of a shape's edges: runs of consecutive edges, in bands of latitude.
+//
+// All edges of a run go forward along one direction, so a run cannot meet itself, and most runs of a
+// detailed outline are apart from all others. That leaves few pairs of edges to test one by one.
+namespace h3cover
+
+const RUN_EDGES_MAX: u64 = 12
+/// Fewer runs than this are searched as one band.
+const RUNS_PER_BAND_MIN: u64 = 24
+const BANDS_MAX: u64 = 1 << 20
+
+/// Edges from point `first` to point `end` of a ring, and the box around them.
+@derive(Copy)
+struct Run {
+    first: u64
+    end: u64
+    ring: u64
+    west: f64
+    east: f64
+    south: f64
+    north: f64
+}
+
+struct Runs {
+    all: Vec<Run>
+    /// The box around all of them.
+    west: f64
+    east: f64
+    low: f64
+    high: f64
+    /// Bands per degree.
+    scale: f64
+    /// Band b has the runs members[offsets[b]]..members[offsets[b + 1]].
+    offsets: Vec<u64>
+    members: Vec<u64>
+}
+
+fn runs_of(rings: Rings) -> Runs {
+    let runs = Runs { all: Vec.with_capacity(rings.points.len() / 4 + 8), west: 1000.0, east: -1000.0, low: 90.0, high: -90.0, scale: 0.0, offsets: [], members: [] }
+    for ring in 0..rings.ring_offsets.len() - 1 {
+        let end = rings.ring_offsets[ring + 1] - 1
+        let first = rings.ring_offsets[ring]
+        while first < end {
+            let run = run_from(rings.points, first, end, ring)
+            runs.all.push(run)
+            first = run.end
+        }
+    }
+    fill_bands(mut runs)
+    runs
+}
+
+/// The longest run from a point, up to a limit.
+@inline
+fn run_from(points: [Point], first: u64, ring_end: u64, ring: u64) -> Run {
+    let last = std.num.min(first + RUN_EDGES_MAX, ring_end)
+    let start = points[first]
+    let middle = points[std.num.min(first + RUN_EDGES_MAX / 2, ring_end)]
+    let along = Point { x: middle.x - start.x, y: middle.y - start.y }
+    if !goes_along(along, start, points[first + 1]) { along = Point { x: points[first + 1].x - start.x, y: points[first + 1].y - start.y } }
+    let run = Run { first: first, end: first + 1, ring: ring, west: start.x, east: start.x, south: start.y, north: start.y }
+    let at = first
+    loop {
+        at += 1
+        let point = points[at]
+        run.west = lesser(run.west, point.x)
+        run.east = greater(run.east, point.x)
+        run.south = lesser(run.south, point.y)
+        run.north = greater(run.north, point.y)
+        if at == last || !goes_along(along, point, points[at + 1]) { break }
+    }
+    run.end = at
+    run
+}
+
+/// Whether the step from one point to another goes forward in a direction, beyond any rounding error.
+@inline
+fn goes_along(along: Point, from: Point, to: Point) -> bool {
+    let x = along.x * (to.x - from.x)
+    let y = along.y * (to.y - from.y)
+    x + y > 1e-15 * (x.abs() + y.abs())
+}
+
+/// The band of a latitude; the outer bands take everything beyond.
+@inline
+fn band_of(runs: Runs, latitude: f64) -> u64 {
+    std.num.min((std.num.max(latitude - runs.low, 0.0) * runs.scale).to_u64(), runs.offsets.len() - 2)
+}
+
+/// Sort the runs into as many bands as leave each in two on average.
+fn fill_bands(mut runs: Runs) {
+    let heights: f64 = 0.0
+    for run in runs.all {
+        runs.west = lesser(runs.west, run.west)
+        runs.east = greater(runs.east, run.east)
+        runs.low = lesser(runs.low, run.south)
+        runs.high = greater(runs.high, run.north)
+        heights += run.north - run.south
+    }
+    let most = std.num.clamp(runs.all.len() / (RUNS_PER_BAND_MIN / 4), 1, BANDS_MAX)
+    // A run is in one band, and on average in one more for each height of a band that it spans.
+    let fitting = runs.all.len().to_f64() * (runs.high - runs.low) / greater(heights, 1e-300)
+    let count = if runs.all.len() < 2 * RUNS_PER_BAND_MIN || !(fitting >= 1.0) { 1 } else { std.num.min(most, std.num.min(fitting, 1e9).to_u64()) }
+    // Bands thinner than this would make the scale infinite for a flat shape.
+    runs.scale = count.to_f64() / greater(runs.high - runs.low, 0.000000001)
+    runs.offsets = Vec.filled(count + 2, 0)
+    if count == 1 {
+        runs.offsets.truncate(2)
+        for at in 0..runs.all.len() { runs.members.push(at) }
+        runs.offsets[1] = runs.all.len()
+        return
+    }
+    runs.offsets.truncate(count + 1)
+    let starts: Vec<u64> = Vec.filled(count + 1, 0)
+    for run in runs.all { for band in band_of(runs, run.south)..=band_of(runs, run.north) { starts[band + 1] += 1 } }
+    for band in 1..=count { starts[band] += starts[band - 1] }
+    for band in 0..=count { runs.offsets[band] = starts[band] }
+    runs.members = Vec.filled(starts[count], 0)
+    for at in 0..runs.all.len() {
+        for band in band_of(runs, runs.all[at].south)..=band_of(runs, runs.all[at].north) {
+            runs.members[starts[band]] = at
+            starts[band] += 1
+        }
+    }
+}
+
+/// How a point lies to the rings, counted by the edges to the east of it.
+@derive(Copy)
+struct Position {
+    /// A ring goes through the point, so the rest means nothing.
+    on_edge: bool
+    /// It is inside of an odd number of rings.
+    inside: bool
+    /// It is inside of the one ring asked about.
+    inside_own: bool
+}
+
+/// The position of a point to all rings but `skipped`, and to the ring `own` by itself.
+fn position(rings: Rings, runs: Runs, point: Point, skipped: u64, own: u64) -> Position {
+    let result = Position { on_edge: false, inside: false, inside_own: false }
+    if !(point.y >= runs.low) { return result }
+    let band = band_of(runs, point.y)
+    for member in runs.offsets[band]..runs.offsets[band + 1] {
+        let number = runs.members[member]
+        if runs.all[number].south > point.y || runs.all[number].north < point.y || runs.all[number].east < point.x { continue }
+        let run = runs.all[number]
+        if run.ring == skipped { continue }
+        let crossed = (rings.points[run.first].y > point.y) != (rings.points[run.end].y > point.y)
+        if run.west <= point.x {
+            crossed = false
+            for edge in run.first..run.end {
+                let a = rings.points[edge]
+                let b = rings.points[edge + 1]
+                if segments_meet(a, b, point, point) { return Position { on_edge: true, inside: false, inside_own: false } }
+                if (a.y > point.y) != (b.y > point.y) && is_left(a, b, point) == (b.y > a.y) { crossed = !crossed }
+            }
+        }
+        if crossed {
+            result.inside = !result.inside
+            if run.ring == own { result.inside_own = !result.inside_own }
+        }
+    }
+    result
+}

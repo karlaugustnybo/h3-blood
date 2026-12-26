@@ -1,0 +1,15 @@
+// The cells of one resolution that a shape touches.
+namespace h3cover
+
+/// Write the cells of `resolution` that share at least a point with the shape, both taken with their
+/// boundaries, ascending. Returns their number; those beyond the room in `cells` are only counted.
+pub fn cover(shape: Shape, resolution: u64, mut cells: [u64]) -> u64 fails { CellError } {
+    if resolution > RESOLUTION_MAX { fail .BadResolution }
+    let tiles = no_tiles(resolution)
+    walk(shape.rings, mut tiles)
+    let touched: Vec<u64> = Vec.with_capacity(tiles.all.len())
+    for number in 0..tiles.all.len() { if tiles.all[number].touched { touched.push(tiles.all[number].cell) } }
+    std.Vec.sort_u64(mut touched)
+    settle_corners(shape, mut tiles)
+    fill(shape, tiles, touched, mut cells)
+}

@@ -1,0 +1,100 @@
+// Well-known binary, the form in which databases, GeoParquet and Shapely exchange shapes.
+namespace h3cover
+
+const WKB_POLYGON: u32 = 3
+const WKB_MULTI_POLYGON: u32 = 6
+/// PostGIS marks a third and fourth coordinate and a reference system with bits, the standard the first
+/// two by adding 1000, 2000 or 3000.
+const WKB_HAS_Z: u32 = 0x80000000
+const WKB_HAS_M: u32 = 0x40000000
+const WKB_HAS_REFERENCE: u32 = 0x20000000
+
+@derive(Copy, Eq, Show)
+pub enum WkbError {
+    /// Bytes that end early, go on after the shape, or have an unknown byte order.
+    BadBytes
+    /// A shape that is not a polygon or multipolygon.
+    NotPolygon
+    /// More points than `POINTS_MAX`.
+    TooMany
+}
+
+/// Rings in the layout of `shape`, not checked in any way.
+pub struct Layout {
+    pub points: Vec<Point>
+    pub ring_offsets: Vec<u64>
+    pub component_offsets: Vec<u64>
+}
+
+/// The bytes and how far they are read. Every read checks that they go on that far.
+@derive(Copy)
+struct Reader {
+    at: u64
+    big_endian: bool
+}
+
+/// Read a polygon or multipolygon, longitude first. Other coordinates are passed over.
+pub fn layout_of_wkb(bytes: [u8]) -> Layout fails { WkbError } {
+    let layout = Layout { points: Vec.with_capacity(std.num.min(bytes.len() / 16, POINTS_MAX)), ring_offsets: [0], component_offsets: [0] }
+    let reader = Reader { at: 0, big_endian: false }
+    let (kind, stride) = read_kind(bytes, mut reader)?
+    if kind == WKB_POLYGON {
+        read_polygon(bytes, mut reader, stride, mut layout)?
+        // An empty polygon is a shape without components, as an empty multipolygon is.
+        if layout.ring_offsets.len() == 1 { layout.component_offsets.truncate(1) }
+    } else {
+        // Each polygon takes at least nine bytes, so the bytes bound this loop.
+        for _ in 0..read_count(bytes, mut reader)? {
+            let (part, part_stride) = read_kind(bytes, mut reader)?
+            if part != WKB_POLYGON { fail .NotPolygon }
+            read_polygon(bytes, mut reader, part_stride, mut layout)?
+        }
+    }
+    if reader.at != bytes.len() { fail .BadBytes }
+    layout
+}
+
+/// Read the byte order and type of a shape. Returns the type without its marks, and the bytes per point.
+fn read_kind(bytes: [u8], mut reader: Reader) -> (u32, u64) fails { WkbError } {
+    if reader.at >= bytes.len() || bytes[reader.at] > 1 { fail .BadBytes }
+    reader.big_endian = bytes[reader.at] == 0
+    reader.at += 1
+    let marked = read_count(bytes, mut reader)?.to_u32()
+    if marked & WKB_HAS_REFERENCE != 0 { let _ = read_count(bytes, mut reader)? }
+    let plain = marked & ~(WKB_HAS_Z | WKB_HAS_M | WKB_HAS_REFERENCE)
+    let kind = plain % 1000
+    let marks = plain / 1000
+    if marks > 3 || (kind != WKB_POLYGON && kind != WKB_MULTI_POLYGON) { fail .NotPolygon }
+    let stride: u64 = 16
+    if marked & WKB_HAS_Z != 0 || marks % 2 == 1 { stride += 8 }
+    if marked & WKB_HAS_M != 0 || marks >= 2 { stride += 8 }
+    (kind, stride)
+}
+
+fn read_count(bytes: [u8], mut reader: Reader) -> u64 fails { WkbError } {
+    if bytes.len() - reader.at < 4 { fail .BadBytes }
+    let value = std.bytes.load_u32_le(bytes, reader.at)
+    reader.at += 4
+    (if reader.big_endian { value.swap_bytes() } else { value }).to_u64()
+}
+
+fn read_polygon(bytes: [u8], mut reader: Reader, stride: u64, mut layout: Layout) fails { WkbError } {
+    // Each ring takes at least four bytes, so the bytes bound this loop.
+    for _ in 0..read_count(bytes, mut reader)? {
+        let count = read_count(bytes, mut reader)?
+        if (bytes.len() - reader.at) / stride < count { fail .BadBytes }
+        if layout.points.len() + count > POINTS_MAX { fail .TooMany }
+        for _ in 0..count {
+            layout.points.push(Point { x: read_number(bytes, reader.at, reader.big_endian), y: read_number(bytes, reader.at + 8, reader.big_endian) })
+            reader.at += stride
+        }
+        layout.ring_offsets.push(layout.points.len())
+    }
+    layout.component_offsets.push(layout.ring_offsets.len() - 1)
+}
+
+@inline
+fn read_number(bytes: [u8], at: u64, big_endian: bool) -> f64 {
+    let bits = std.bytes.load_u64_le(bytes, at)
+    std.f64.from_bits(if big_endian { bits.swap_bytes() } else { bits })
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "h3cover"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["h3cover_*"] }
+}

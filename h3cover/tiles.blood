@@ -1,0 +1,257 @@
+// The cells met while following edges, each with its boundary as a ring in longitude and latitude.
+namespace h3cover
+
+/// More than the rounding error of any determinant here, per degree of its longest side: Shewchuk's bound
+/// of 3.4e-16 times the largest difference of two longitudes, 1800, rounded up.
+const DOUBT: f64 = 1e-12
+/// The most vertices of a boundary, and three more to close a ring around a pole.
+const RING_POINTS_MAX: u64 = 13
+/// No tile: a link that has not been looked up.
+const TILE_NONE: u64 = 0xffffffffffffffff
+
+/// Steps to the hexagons over the six sides, side 0 being that between corners 0 and 1.
+const STEPS_I: [i64; 6] = [1, 0, -1, -1, 0, 1]
+const STEPS_J: [i64; 6] = [1, 1, 0, -1, -1, 0]
+/// The digits of those steps, after 0 to 5 turns counterclockwise.
+const STEP_DIRECTIONS: [u64; 36] = [
+    6, 2, 3, 1, 5, 4
+    2, 3, 1, 5, 4, 6
+    3, 1, 5, 4, 6, 2
+    1, 5, 4, 6, 2, 3
+    5, 4, 6, 2, 3, 1
+    4, 6, 2, 3, 1, 5
+]
+const TURNS_NONE: u64 = 6
+const CORNERS_UNKNOWN: u64 = 64
+
+/// A cell. A plain one is a convex hexagon inside one face whose ring needs no moving over the date line,
+/// so that following an edge through it takes only the signs of a few determinants. Any other cell is
+/// tested exactly against its ring, and its neighbours are found through its index.
+struct Tile {
+    cell: u64
+    /// For a plain tile, its place on its face.
+    face: u64
+    i: i64
+    j: i64
+    /// `turns_on` its face for its base cell, or `TURNS_NONE`.
+    turns: u64
+    plain: bool
+    touched: bool
+    /// For a plain tile: the sides that an odd number of edges cross, one bit each.
+    crossed: u64
+    /// Whether `crossed` misses edges, as they were not followed but searched for.
+    searched: bool
+    /// The corners that are inside the shape, one bit each, or `CORNERS_UNKNOWN`.
+    inside: u64
+    /// The last edge that was tested here, and in which copies of the world, one bit each.
+    edge: u64
+    copies: u64
+    /// For a plain tile: the longitudes of the corners, the first one again, and then the latitudes.
+    corners: [f64; 14]
+    /// For a plain tile: the plain tiles with the same corners over each side, or `TILE_NONE`.
+    links: [u64; 6]
+    /// For other tiles: the part of `Tiles.points` with the ring.
+    first: u64
+    end: u64
+}
+
+struct Tiles {
+    resolution: u64
+    all: Vec<Tile>
+    points: Vec<Point>
+    /// An open hash table of tile numbers plus one, never more than half full. Its size is a power of two.
+    slots: Vec<u64>
+}
+
+fn no_tiles(resolution: u64) -> Tiles {
+    Tiles { resolution: resolution, all: Vec.with_capacity(64), points: [], slots: Vec.filled(256, 0) }
+}
+
+/// The tile of a cell, made if there is none yet.
+fn tile_of(mut tiles: Tiles, cell: u64) -> u64 {
+    let slot = slot_of(tiles, cell)
+    if tiles.slots[slot] != 0 { return tiles.slots[slot] - 1 }
+    let place = locate(cell)
+    let (i, j) = axes(place.at)
+    let turns = turns_on(place.face, base_of(cell)) ?? TURNS_NONE
+    add_tile(mut tiles, slot, cell, place.face, (i, j), turns, !is_pentagon(cell) && is_inside_face((i, j), tiles.resolution))
+}
+
+/// The slot that holds a cell, or the free one where it belongs.
+@inline
+fn slot_of(tiles: Tiles, cell: u64) -> u64 {
+    let last = tiles.slots.len() - 1
+    // The last digits of a cell are all 7, so take the high bits of a product instead.
+    let slot = (cell.wrapping_mul(0x9e3779b97f4a7c15) >> 32) & last
+    loop {
+        let held = tiles.slots[slot]
+        if held == 0 || tiles.all[held - 1].cell == cell { return slot }
+        slot = (slot + 1) & last
+    }
+}
+
+fn add_tile(mut tiles: Tiles, slot: u64, cell: u64, face: u64, at: (i64, i64), turns: u64, inside: bool) -> u64 {
+    let (i, j) = at
+    let tile = Tile { cell: cell, face: face, i: i, j: j, turns: turns, plain: false, touched: false, crossed: 0, searched: false, inside: CORNERS_UNKNOWN, edge: TILE_NONE, copies: 0, corners: [0.0; 14], links: [TILE_NONE; 6], first: 0, end: 0 }
+    if inside {
+        tile.corners = with_repeated_first(corners_inside_face(face, at, tiles.resolution))
+        tile.plain = is_plain(tile.corners)
+    }
+    if !tile.plain { add_ring(mut tiles, mut tile) }
+    push_tile(mut tiles, slot, move tile)
+}
+
+/// Give a tile that is not plain its ring.
+fn add_ring(mut tiles: Tiles, mut tile: Tile) {
+    let ring = [Point { x: 0.0, y: 0.0 }; 13]
+    let count = cell_ring(tile.cell, mut ring)
+    tile.first = tiles.points.len()
+    for at in 0..count { tiles.points.push(ring[at]) }
+    tile.end = tiles.points.len()
+}
+
+@inline
+fn push_tile(mut tiles: Tiles, slot: u64, move tile: Tile) -> u64 {
+    let number = tiles.all.len()
+    tiles.all.push(move tile)
+    tiles.slots[slot] = number + 1
+    if 2 * tiles.all.len() > tiles.slots.len() { grow(mut tiles) }
+    number
+}
+
+fn grow(mut tiles: Tiles) {
+    tiles.slots = Vec.filled(4 * tiles.slots.len(), 0)
+    for number in 0..tiles.all.len() {
+        let slot = slot_of(tiles, tiles.all[number].cell)
+        tiles.slots[slot] = number + 1
+    }
+}
+
+@inline
+fn with_repeated_first(corners: [f64; 12]) -> [f64; 14] {
+    [
+        corners[0], corners[1], corners[2], corners[3], corners[4], corners[5], corners[0]
+        corners[6], corners[7], corners[8], corners[9], corners[10], corners[11], corners[6]
+    ]
+}
+
+/// Whether six corners turn left at every corner by more than the rounding error, and do not jump over
+/// the date line.
+fn is_plain(corners: [f64; 14]) -> bool {
+    for side in 0..6 {
+        if (corners[side + 1] - corners[side]).abs() > 90.0 { return false }
+        let after = if side < 5 { side + 2 } else { 1 }
+        if !(height(corners, side, Point { x: corners[after], y: corners[after + 7] }) > height_doubt(corners, side)) { return false }
+    }
+    true
+}
+
+/// Positive for a point on the inner side of a side's line.
+@inline
+fn height(corners: [f64; 14], side: u64, point: Point) -> f64 {
+    let dx = corners[side + 1] - corners[side]
+    let dy = corners[side + 8] - corners[side + 7]
+    std.f64.fma(dx, point.y - corners[side + 7], -dy * (point.x - corners[side]))
+}
+
+/// The most that rounding can add to `height`.
+@inline
+fn height_doubt(corners: [f64; 14], side: u64) -> f64 {
+    DOUBT * ((corners[side + 1] - corners[side]).abs() + (corners[side + 8] - corners[side + 7]).abs())
+}
+
+/// The plain tile over a side of a plain tile. The corners between them have the same numbers in both, as
+/// those come from their place on the face.
+@inline
+fn over_side(mut tiles: Tiles, number: u64, side: u64) -> u64 {
+    let known = tiles.all[number].links[side]
+    if known != TILE_NONE { known } else { link(mut tiles, number, side) }
+}
+
+fn link(mut tiles: Tiles, number: u64, side: u64) -> u64 {
+    let face = tiles.all[number].face
+    let i = tiles.all[number].i + STEPS_I[side]
+    let j = tiles.all[number].j + STEPS_J[side]
+    if !is_inside_face((i, j), tiles.resolution) { return TILE_NONE }
+    let turns = tiles.all[number].turns
+    let cell = tiles.all[number].cell
+    if turns == TURNS_NONE || step_digits(mut cell, STEP_DIRECTIONS[6 * turns + side]) != 0 {
+        cell = index_of(FaceIjk { face: face, at: on_three_axes(i, j) }, tiles.resolution)
+        turns = turns_on(face, base_of(cell)) ?? TURNS_NONE
+    }
+    let slot = slot_of(tiles, cell)
+    let opposite = (side + 3) % 6
+    let found = if tiles.slots[slot] != 0 { tiles.slots[slot] - 1 } else { add_tile_beside(mut tiles, slot, cell, number, side, turns) }
+    if !tiles.all[found].plain { return TILE_NONE }
+    tiles.all[number].links[side] = found
+    tiles.all[found].links[opposite] = number
+    found
+}
+
+/// Add the tile over a side of a plain one, inside the same face. It takes over the two corners between them.
+fn add_tile_beside(mut tiles: Tiles, slot: u64, cell: u64, number: u64, side: u64, turns: u64) -> u64 {
+    let face = tiles.all[number].face
+    let at = (tiles.all[number].i + STEPS_I[side], tiles.all[number].j + STEPS_J[side])
+    let (i, j) = at
+    let tile = Tile { cell: cell, face: face, i: i, j: j, turns: turns, plain: false, touched: false, crossed: 0, searched: false, inside: CORNERS_UNKNOWN, edge: TILE_NONE, copies: 0, corners: [0.0; 14], links: [TILE_NONE; 6], first: 0, end: 0 }
+    let opposite = (side + 3) % 6
+    for (there, here) in [(side + 1, opposite), (side, (opposite + 1) % 6)] {
+        tile.corners[here] = tiles.all[number].corners[there]
+        tile.corners[here + 7] = tiles.all[number].corners[there + 7]
+    }
+    let plane = plane_of(face, tiles.resolution)
+    set_corners(mut tile.corners, 7, plane, at, tiles.resolution, (opposite + 2) % 6, (opposite + 3) % 6)
+    set_corners(mut tile.corners, 7, plane, at, tiles.resolution, (opposite + 4) % 6, (opposite + 5) % 6)
+    tile.corners[6] = tile.corners[0]
+    tile.corners[13] = tile.corners[7]
+    tile.plain = is_plain(tile.corners)
+    if !tile.plain { add_ring(mut tiles, mut tile) }
+    push_tile(mut tiles, slot, move tile)
+}
+
+/// A tile's ring, in order. Returns the number of points.
+fn ring_of(tiles: Tiles, number: u64, mut ring: [Point]) -> u64 {
+    if tiles.all[number].plain {
+        for at in 0..6 { ring[at] = Point { x: tiles.all[number].corners[at], y: tiles.all[number].corners[at + 7] } }
+        return 6
+    }
+    let first = tiles.all[number].first
+    let count = tiles.all[number].end - first
+    for at in 0..count { ring[at] = tiles.points[first + at] }
+    count
+}
+
+/// A cell's boundary as a ring in the plane: continuous over the date line, and closed along the pole if
+/// it goes around one. Returns the number of points.
+fn cell_ring(cell: u64, mut ring: [Point]) -> u64 {
+    assert ring.len() >= RING_POINTS_MAX
+    let count = boundary_unchecked(cell, mut ring)
+    let west = ring[0].x
+    let east = ring[0].x
+    for at in 1..count {
+        west = lesser(west, ring[at].x)
+        east = greater(east, ring[at].x)
+    }
+    if east - west <= 180.0 { return count }
+    let latitudes = ring[0].y
+    for at in 1..count {
+        ring[at].x = continued(ring[at].x, ring[at - 1].x)
+        latitudes += ring[at].y
+    }
+    let first = ring[0]
+    let closing = continued(first.x, ring[count - 1].x)
+    if (closing - first.x).abs() <= 180.0 { return count }
+    let pole: f64 = if latitudes > 0.0 { 90.0 } else { -90.0 }
+    ring[count] = Point { x: closing, y: first.y }
+    ring[count + 1] = Point { x: closing, y: pole }
+    ring[count + 2] = Point { x: first.x, y: pole }
+    count + 3
+}
+
+/// The copy of a longitude at most half a turn from the one before. Both are in -540..540.
+fn continued(longitude: f64, previous: f64) -> f64 {
+    let result = longitude
+    while result - previous > 180.0 { result -= 360.0 }
+    while result - previous < -180.0 { result += 360.0 }
+    result
+}

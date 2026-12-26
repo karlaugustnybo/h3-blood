@@ -1,0 +1,655 @@
+// The H3 grid: points to cells, cells to centres and boundaries, parents and neighbours. Derived from
+// h3o 0.7.0 and H3 4.5.0 and modified: ported to Blood, with a projection of its own (see `project`)
+// instead of theirs. See NOTICE.
+namespace h3cover
+
+pub const RESOLUTION_MAX: u64 = 15
+/// A pentagon's boundary at odd resolutions: five corners and five crossings of icosahedron edges.
+pub const BOUNDARY_VERTICES_MAX: u64 = 10
+/// Bounds the work of `disk`, which grows with the square of the radius.
+pub const DISK_RADIUS_MAX: u64 = 100
+
+/// A resolution 0 cell's spacing in the gnomonic plane of a face.
+const SPACING_ROOT: f64 = 0.381966011250105
+const HALF_SQRT3: f64 = 0.8660254037844386
+
+const BASE_CELLS: u64 = 122
+/// The pentagons among the base cells, one bit each, 64 to a word.
+const PENTAGONS: [u64; 2] = [0x8402004001004010, 0x0020080200080100]
+
+@derive(Copy, Eq, Show)
+pub enum CellError {
+    BadCell
+    BadPoint
+    BadResolution
+    BadRadius
+}
+
+/// Longitude and latitude in degrees.
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+/// Hexagon coordinates on three axes 120 degrees apart. Normal form: none negative, one zero.
+@derive(Copy)
+struct Ijk {
+    i: i64
+    j: i64
+    k: i64
+}
+
+@derive(Copy)
+struct FaceIjk {
+    face: u64
+    at: Ijk
+}
+
+/// The cell of `resolution` that holds a point. Any finite longitude is taken; it wraps.
+pub fn cell_at(point: Point, resolution: u64) -> u64 fails { CellError } {
+    if resolution > RESOLUTION_MAX { fail .BadResolution }
+    if !point.x.is_finite() || !(point.y.abs() <= 90.0) { fail .BadPoint }
+    cell_at_unchecked(point, resolution)
+}
+
+/// `cell_at` for a finite point and a resolution that exists.
+fn cell_at_unchecked(point: Point, resolution: u64) -> u64 {
+    let (up, out) = sine_cosine(point.y)
+    let (east, along) = sine_cosine(point.x)
+    let vector = [out * along, out * east, up]
+    let face = closest_face(vector)
+    index_of(FaceIjk { face: face, at: hexagon_at(vector, face, resolution) }, resolution)
+}
+
+pub fn centre(cell: u64) -> Point fails { CellError } {
+    if !is_cell(cell) { fail .BadCell }
+    centre_unchecked(cell)
+}
+
+/// `centre` for a cell known to be valid.
+pub fn centre_unchecked(cell: u64) -> Point {
+    let place = locate(cell)
+    let resolution = resolution_of(cell)
+    let (i, j) = corner_grid(axes(place.at), resolution)
+    project(plane_of(place.face, resolution), i.to_f64(), j.to_f64())
+}
+
+/// Write the corners counterclockwise into `ring` and return their number. A cell across an edge of
+/// the icosahedron has an extra vertex where each of its sides crosses that edge.
+pub fn boundary(cell: u64, mut ring: [Point]) -> u64 fails { CellError } {
+    if !is_cell(cell) { fail .BadCell }
+    boundary_unchecked(cell, mut ring)
+}
+
+/// `boundary` for a cell known to be valid.
+pub fn boundary_unchecked(cell: u64, mut ring: [Point]) -> u64 {
+    assert ring.len() >= BOUNDARY_VERTICES_MAX
+    let place = locate(cell)
+    let resolution = resolution_of(cell)
+    if !is_pentagon(cell) && is_inside_face(axes(place.at), resolution) {
+        let corners = corners_inside_face(place.face, axes(place.at), resolution)
+        for at in 0..6 { ring[at] = Point { x: corners[at], y: corners[at + 6] } }
+        return 6
+    }
+    boundary_over_edges(place, resolution, if is_pentagon(cell) { 5 } else { 6 }, mut ring)
+}
+
+pub fn parent(cell: u64, resolution: u64) -> u64 fails { CellError } {
+    if !is_cell(cell) { fail .BadCell }
+    if resolution > resolution_of(cell) { fail .BadResolution }
+    let unused = (1u64 << (3 * (RESOLUTION_MAX - resolution))) - 1;
+    (cell & ~(15u64 << 52)) | (resolution << 52) | unused
+}
+
+/// Every cell within `radius` steps, the cell itself included, ascending.
+pub fn disk(cell: u64, radius: u64) -> Vec<u64> fails { CellError } {
+    if !is_cell(cell) { fail .BadCell }
+    if radius > DISK_RADIUS_MAX { fail .BadRadius }
+    let all: Vec<u64> = [cell]
+    let inner: Vec<u64> = []
+    let ring: Vec<u64> = [cell]
+    for _ in 0..radius {
+        let next: Vec<u64> = []
+        for near in ring {
+            for direction in 1..7 {
+                if neighbour(near, direction) is .Some(found) {
+                    // A neighbour of this ring is on it, just inside it or just outside it.
+                    if !holds(ring, found) && !holds(inner, found) { next.push(found) }
+                }
+            }
+        }
+        sort_unique(mut next)
+        for found in next { all.push(found) }
+        inner = ring
+        ring = next
+    }
+    std.Vec.sort_u64(mut all)
+    all
+}
+
+pub fn is_cell(cell: u64) -> bool {
+    if cell >> 56 != 8 || base_of(cell) >= BASE_CELLS { return false }
+    let resolution = resolution_of(cell)
+    for level in 1..=RESOLUTION_MAX {
+        if (digit(cell, level) == 7) != (level > resolution) { return false }
+    }
+    // A pentagon has no children on its k side.
+    !(is_pentagon_base(base_of(cell)) && leading_digit(cell) == 1)
+}
+
+pub fn is_pentagon(cell: u64) -> bool {
+    is_pentagon_base(base_of(cell)) && leading_digit(cell) == 0
+}
+
+@inline
+pub fn resolution_of(cell: u64) -> u64 { (cell >> 52) & 15 }
+
+/// The base cells as cells of resolution 0, `number` below 122.
+pub fn base_cell(number: u64) -> u64 {
+    assert number < BASE_CELLS
+    0x08001fffffffffff | (number << 45)
+}
+
+/// The child of a cell by its digit, 0 for the centre. A pentagon has no child 1.
+pub fn child(cell: u64, number: u64) -> u64 {
+    let resolution = resolution_of(cell) + 1
+    with_digit((cell & ~(15u64 << 52)) | (resolution << 52), resolution, number)
+}
+
+pub fn sort_unique(mut cells: Vec<u64>) {
+    std.Vec.sort_u64(mut cells)
+    let kept: u64 = 0
+    for at in 0..cells.len() {
+        if kept > 0 && cells[kept - 1] == cells[at] { continue }
+        cells[kept] = cells[at]
+        kept += 1
+    }
+    cells.truncate(kept)
+}
+
+priv fn holds(sorted: [u64], cell: u64) -> bool {
+    let low: u64 = 0
+    let high = sorted.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if sorted[middle] < cell { low = middle + 1 } else { high = middle }
+    }
+    low < sorted.len() && sorted[low] == cell
+}
+
+// The index: one digit of three bits per resolution, 7 where unused.
+
+@inline
+fn base_of(cell: u64) -> u64 { (cell >> 45) & 127 }
+
+@inline
+fn is_pentagon_base(base: u64) -> bool { (PENTAGONS[base / 64] >> (base % 64)) & 1 == 1 }
+
+@inline
+fn digit(cell: u64, resolution: u64) -> u64 { (cell >> (3 * (RESOLUTION_MAX - resolution))) & 7 }
+
+@inline
+fn with_digit(cell: u64, resolution: u64, value: u64) -> u64 {
+    let shift = 3 * (RESOLUTION_MAX - resolution);
+    (cell & ~(7u64 << shift)) | (value << shift)
+}
+
+/// The first digit that is not 0, or 0 if there is none.
+fn leading_digit(cell: u64) -> u64 {
+    for resolution in 1..=resolution_of(cell) {
+        let value = digit(cell, resolution)
+        if value != 0 { return value }
+    }
+    0
+}
+
+/// A digit's direction after a turn of 60 degrees.
+const COUNTERCLOCKWISE: [u64; 7] = [0, 5, 3, 1, 6, 4, 2]
+const CLOCKWISE: [u64; 7] = [0, 3, 6, 2, 5, 1, 4]
+
+fn turned(cell: u64, turn: [u64; 7]) -> u64 {
+    let result = cell
+    for resolution in 1..=resolution_of(cell) { result = with_digit(result, resolution, turn[digit(cell, resolution)]) }
+    result
+}
+
+/// A turn counterclockwise about a pentagon, which skips the k side it lacks.
+fn turned_pentagon(cell: u64) -> u64 {
+    let once = turned(cell, COUNTERCLOCKWISE)
+    if leading_digit(cell) == 3 { turned(once, COUNTERCLOCKWISE) } else { once }
+}
+
+/// The cell one step away, or none on the side that a pentagon lacks.
+pub fn neighbour(cell: u64, direction: u64) -> Option<u64> {
+    let base = base_of(cell)
+    let result = cell
+    let step = step_digits(mut result, direction)
+    let turns: u64 = 0
+    if step != 0 {
+        if BASE_NEIGHBOURS[7 * base + step] == 255 {
+            // The missing side of a pentagon borders the neighbour on its ik side.
+            step = 5
+            result = turned(result, COUNTERCLOCKWISE)
+        }
+        turns = BASE_NEIGHBOUR_TURNS[7 * base + step]
+        result = (result & ~(127u64 << 45)) | (BASE_NEIGHBOURS[7 * base + step] << 45)
+    }
+    let new_base = base_of(result)
+    if !is_pentagon_base(new_base) {
+        for _ in 0..turns { result = turned(result, COUNTERCLOCKWISE) }
+        return .Some(result)
+    }
+    if leading_digit(result) == 1 {
+        // The step went into the part that the pentagon lacks.
+        if base == new_base {
+            match leading_digit(cell) {
+                0 => return .None
+                3 => { result = turned(result, COUNTERCLOCKWISE) }
+                5 => { result = turned(result, CLOCKWISE) }
+                _ => {}
+            }
+        } else if is_clockwise_face(new_base, BASE_HOMES[4 * base].to_u64()) {
+            result = turned(result, CLOCKWISE)
+        }
+    }
+    for _ in 0..turns { result = turned_pentagon(result) }
+    .Some(result)
+}
+
+/// Take a step in the digits of a cell. Returns the step that is left to take between the base cells, 0 if
+/// the cell stays in its own.
+@inline
+fn step_digits(mut cell: u64, direction: u64) -> u64 {
+    let step = direction
+    let level = resolution_of(cell)
+    while level > 0 && step != 0 {
+        let entry = 7 * digit(cell, level) + step
+        let odd = level % 2 == 1
+        cell = with_digit(cell, level, if odd { STEP_DIGITS_ODD[entry] } else { STEP_DIGITS_EVEN[entry] })
+        step = if odd { STEP_CARRIES_ODD[entry] } else { STEP_CARRIES_EVEN[entry] }
+        level -= 1
+    }
+    step
+}
+
+/// How many times 60 degrees the directions of a base cell's digits are turned counterclockwise from those
+/// of a face that it reaches into. Those of a pentagon differ from part to part, so it has none.
+fn turns_on(face: u64, base: u64) -> Option<u64> {
+    if is_pentagon_base(base) { return .None }
+    for at in 27 * face..27 * face + 27 { if FACE_BASE_CELLS[at] / 8 == base { return .Some(FACE_BASE_CELLS[at] % 8) } }
+    .None
+}
+
+fn is_clockwise_face(base: u64, face: u64) -> bool {
+    BASE_CLOCKWISE_FACES[2 * base] == face || BASE_CLOCKWISE_FACES[2 * base + 1] == face
+}
+
+// Hexagon coordinates.
+
+@inline
+fn normal(at: Ijk) -> Ijk {
+    let least = std.num.min(at.i, std.num.min(at.j, at.k))
+    Ijk { i: at.i - least, j: at.j - least, k: at.k - least }
+}
+
+@inline
+fn sum(a: Ijk, b: Ijk) -> Ijk { Ijk { i: a.i + b.i, j: a.j + b.j, k: a.k + b.k } }
+
+/// The same place in the seven times finer grid of the next resolution.
+@inline
+fn finer(at: Ijk, counterclockwise: bool) -> Ijk {
+    if counterclockwise { return normal(Ijk { i: 3 * at.i + at.j, j: 3 * at.j + at.k, k: at.i + 3 * at.k }) }
+    normal(Ijk { i: 3 * at.i + at.k, j: at.i + 3 * at.j, k: at.j + 3 * at.k })
+}
+
+/// The cell of the next coarser resolution around a cell.
+fn coarser(at: Ijk, counterclockwise: bool) -> Ijk {
+    let i = at.i - at.k
+    let j = at.j - at.k
+    let (ni, nj) = if counterclockwise { (3 * i - j, i + 2 * j) } else { (2 * i + j, 3 * j - i) }
+    normal(Ijk { i: (ni.to_f64() / 7.0).round().to_i64(), j: (nj.to_f64() / 7.0).round().to_i64(), k: 0 })
+}
+
+@inline
+fn turned_counterclockwise(at: Ijk) -> Ijk { normal(Ijk { i: at.i + at.k, j: at.i + at.j, k: at.j + at.k }) }
+
+@inline
+fn turned_clockwise(at: Ijk) -> Ijk { normal(Ijk { i: at.i + at.j, j: at.j + at.k, k: at.i + at.k }) }
+
+@inline
+fn direction_of(number: u64) -> Ijk {
+    Ijk { i: ((number >> 2) & 1).to_i64(), j: ((number >> 1) & 1).to_i64(), k: (number & 1).to_i64() }
+}
+
+/// The index of the cell at a place on a face.
+fn index_of(place: FaceIjk, resolution: u64) -> u64 {
+    let cell = 0x08001fffffffffff | (resolution << 52)
+    let at = place.at
+    let level = resolution
+    while level > 0 {
+        let odd = level % 2 == 1
+        let above = coarser(at, odd)
+        let middle = finer(above, odd)
+        let offset = normal(Ijk { i: at.i - middle.i, j: at.j - middle.j, k: at.k - middle.k })
+        assert offset.i <= 1 && offset.j <= 1 && offset.k <= 1
+        cell = with_digit(cell, level, (4 * offset.i + 2 * offset.j + offset.k).to_u64())
+        at = above
+        level -= 1
+    }
+    assert at.i <= 2 && at.j <= 2 && at.k <= 2
+    let entry = FACE_BASE_CELLS[27 * place.face + (9 * at.i + 3 * at.j + at.k).to_u64()]
+    let base = entry / 8
+    let turns = entry % 8
+    cell = (cell & ~(127u64 << 45)) | (base << 45)
+    if !is_pentagon_base(base) {
+        for _ in 0..turns { cell = turned(cell, COUNTERCLOCKWISE) }
+        return cell
+    }
+    if leading_digit(cell) == 1 { cell = turned(cell, if is_clockwise_face(base, place.face) { CLOCKWISE } else { COUNTERCLOCKWISE }) }
+    for _ in 0..turns { cell = turned_pentagon(cell) }
+    cell
+}
+
+/// A cell's centre on the face that it lies on.
+fn locate(cell: u64) -> FaceIjk {
+    let base = base_of(cell)
+    let resolution = resolution_of(cell)
+    let pentagon = is_pentagon_base(base)
+    let leading = if pentagon { leading_digit(cell) } else { 0 }
+    let digits = cell
+    if leading == 5 {
+        // The part beyond the missing one is laid out as if the missing one were closed up.
+        digits = turned(cell, CLOCKWISE)
+        leading = leading_digit(digits)
+    }
+    let home = 4 * base
+    let place = FaceIjk { face: BASE_HOMES[home].to_u64(), at: Ijk { i: BASE_HOMES[home + 1], j: BASE_HOMES[home + 2], k: BASE_HOMES[home + 3] } }
+    for level in 1..=resolution {
+        place.at = normal(sum(finer(place.at, level % 2 == 1), direction_of(digit(digits, level))))
+    }
+    // Only even resolutions line up with the face's edges.
+    let odd = resolution % 2 == 1
+    let even = FaceIjk { face: place.face, at: if odd { finer(place.at, false) } else { place.at } }
+    let even_resolution = if odd { resolution + 1 } else { resolution }
+    if fold(mut even, even_resolution, pentagon && leading == 4, false) == Fold.Inside { return place }
+    if pentagon {
+        // Near a pentagon the move can lead over a second edge, of the five faces around it.
+        for _ in 0..5 { if fold(mut even, even_resolution, false, false) == Fold.Inside { break } }
+    }
+    if odd { even.at = coarser(even.at, false) }
+    even
+}
+
+@derive(Copy, Eq)
+enum Fold { Inside, OnEdge, Moved }
+
+/// The steps from a face's centre to the point where its i axis meets an edge's end, at an even resolution.
+@inline
+fn reach_of(resolution: u64, corners: bool) -> i64 {
+    let reach: i64 = if corners { 6 } else { 2 }
+    for _ in 0..resolution / 2 { reach *= 7 }
+    reach
+}
+
+/// Move a place beyond an edge of its face into the system of the face there. `resolution` is even;
+/// `corners` tells that the place is in the grid of `corner_grid`.
+priv fn fold(mut place: FaceIjk, resolution: u64, pentagon_i: bool, corners: bool) -> Fold {
+    let reach = reach_of(resolution, corners)
+    let at = place.at
+    let total = at.i + at.j + at.k
+    if total < reach { return .Inside }
+    if total == reach { return if corners { .OnEdge } else { .Inside } }
+    let side = side_towards(at)
+    if side == 2 && pentagon_i {
+        let about = turned_clockwise(Ijk { i: at.i - reach, j: at.j, k: at.k })
+        place.at = Ijk { i: about.i + reach, j: about.j, k: about.k }
+    }
+    place = across(place, side, reach / 2)
+    if corners && place.at.i + place.at.j + place.at.k == reach { .OnEdge } else { .Moved }
+}
+
+/// The side of its face that a place lies towards: 1 ij, 2 ki, 3 jk.
+@inline
+fn side_towards(at: Ijk) -> u64 { if at.k == 0 { 1 } else if at.j > 0 { 3 } else { 2 } }
+
+/// The same place in the system of the face on a side. `unit` is half the reach of a face.
+fn across(place: FaceIjk, side: u64, unit: i64) -> FaceIjk {
+    let entry = 5 * (4 * place.face + side)
+    let at = place.at
+    for _ in 0..FACE_NEIGHBOURS[entry + 4] { at = turned_counterclockwise(at) }
+    FaceIjk {
+        face: FACE_NEIGHBOURS[entry].to_u64(),
+        at: normal(Ijk { i: at.i + unit * FACE_NEIGHBOURS[entry + 1], j: at.j + unit * FACE_NEIGHBOURS[entry + 2], k: at.k + unit * FACE_NEIGHBOURS[entry + 3] }),
+    }
+}
+
+/// Which side of `face` the face `other` is on.
+fn side_of(face: u64, other: u64) -> u64 {
+    for side in 1..4 { if FACE_NEIGHBOURS[5 * (4 * face + side)].to_u64() == other { return side } }
+    assert false
+    0
+}
+
+// Boundaries.
+//
+// Two cells touch at a corner only if they have the same numbers for it. So every corner is computed from
+// its whole coordinates on one face, whichever cell asks: in the grid of `corner_grid`, which is lined up
+// with the faces and holds the centres and corners of all cells of a resolution.
+
+/// A place on two axes, i and j, 120 degrees apart.
+@inline
+fn axes(at: Ijk) -> (i64, i64) { (at.i - at.k, at.j - at.k) }
+
+/// The three axes again.
+@inline
+fn on_three_axes(i: i64, j: i64) -> Ijk { normal(Ijk { i: i, j: j, k: 0 }) }
+
+/// A cell's centre in the grid of the corners. An odd resolution takes one more aperture 7 step to line
+/// up with the face, so its grid is that of the next resolution.
+@inline
+fn corner_grid(at: (i64, i64), resolution: u64) -> (i64, i64) {
+    let (i, j) = at
+    if resolution % 2 == 0 { (3 * i, 3 * j) } else { (9 * i - 3 * j, 3 * i + 6 * j) }
+}
+
+/// A cell's corners about its centre in the grid of the corners, counterclockwise from the i axis: the i
+/// of all six, then the j; for even resolutions and then for odd ones.
+const CORNERS: [i64; 24] = [
+    2, 1, -1, -2, -1, 1, 1, 2, 1, -1, -2, -1
+    5, 1, -4, -5, -1, 4, 4, 5, 1, -4, -5, -1
+]
+
+/// Whether all corners of a hexagon are inside the face, and not on its edges.
+@inline
+fn is_inside_face(at: (i64, i64), resolution: u64) -> bool {
+    let (i, j) = corner_grid(at, resolution)
+    let total = i + j - 3 * std.num.min(0, std.num.min(i, j))
+    // A corner is at most this many steps further out.
+    total + (if resolution % 2 == 0 { 3 } else { 9 }) < reach_of(resolution + resolution % 2, true)
+}
+
+/// The corners of a hexagon inside a face: six longitudes, then six latitudes.
+fn corners_inside_face(face: u64, at: (i64, i64), resolution: u64) -> [f64; 12] {
+    let plane = plane_of(face, resolution)
+    let corners = [0.0f64; 12]
+    for pair in 0..3 { set_corners(mut corners, 6, plane, at, resolution, 2 * pair, 2 * pair + 1) }
+    corners
+}
+
+/// Compute two corners of a hexagon: the longitudes, and the latitudes `apart` further on.
+@inline
+fn set_corners(mut corners: [f64], apart: u64, plane: Plane, at: (i64, i64), resolution: u64, first: u64, second: u64) {
+    let (i, j) = corner_grid(at, resolution)
+    let odd = 12 * (resolution % 2)
+    let is = std.simd.f64x2.from_array([(i + CORNERS[odd + first]).to_f64(), (i + CORNERS[odd + second]).to_f64()])
+    let js = std.simd.f64x2.from_array([(j + CORNERS[odd + first + 6]).to_f64(), (j + CORNERS[odd + second + 6]).to_f64()])
+    let (longitudes, latitudes) = project_pair(plane, is, js)
+    corners[first] = std.simd.f64x2.lane(longitudes, 0)
+    corners[second] = std.simd.f64x2.lane(longitudes, 1)
+    corners[first + apart] = std.simd.f64x2.lane(latitudes, 0)
+    corners[second + apart] = std.simd.f64x2.lane(latitudes, 1)
+}
+
+/// The boundary of a cell with corners on or over an edge of its face, or of a pentagon.
+fn boundary_over_edges(place: FaceIjk, cell_resolution: u64, corners: u64, mut ring: [Point]) -> u64 {
+    let resolution = cell_resolution + cell_resolution % 2
+    let (i, j) = corner_grid(axes(place.at), cell_resolution)
+    let odd = 12 * (cell_resolution % 2)
+    let count: u64 = 0
+    let last = place
+    let last_fold = Fold.Inside
+    // The last pass only looks for a crossing on the last side.
+    for number in 0..corners + 1 {
+        let at = odd + number % corners
+        let next = FaceIjk { face: place.face, at: on_three_axes(i + CORNERS[at], j + CORNERS[at + 6]) }
+        let folded = fold(mut next, resolution, false, true)
+        // A pentagon's corners may be over a second edge, of the five faces around it.
+        if corners == 5 { for _ in 0..4 { if folded == Fold.Moved { folded = fold(mut next, resolution, false, true) } } }
+        // At even resolutions corners, not sides, lie on the edges of the icosahedron.
+        if number > 0 && next.face != last.face && folded != Fold.OnEdge && last_fold != Fold.OnEdge {
+            ring[count] = edge_crossing(last, next, resolution)
+            count += 1
+        }
+        if number < corners {
+            ring[count] = corner_point(next, resolution, folded == Fold.OnEdge)
+            count += 1
+        }
+        last = next
+        last_fold = folded
+    }
+    count
+}
+
+/// A corner on an edge is on two faces, and takes its numbers from the first of them.
+fn corner_point(place: FaceIjk, resolution: u64, on_edge: bool) -> Point {
+    let chosen = place
+    if on_edge {
+        let other = across(place, side_towards(place.at), reach_of(resolution, true) / 2)
+        if other.face < place.face { chosen = other }
+    }
+    let (i, j) = axes(chosen.at)
+    project(plane_of(chosen.face, resolution), i.to_f64(), j.to_f64())
+}
+
+/// Where the side between corners inside two neighbouring faces crosses the edge between those faces,
+/// computed on the first of them.
+fn edge_crossing(a: FaceIjk, b: FaceIjk, resolution: u64) -> Point {
+    let near = if a.face < b.face { a } else { b }
+    let far = if a.face < b.face { b } else { a }
+    let reach = reach_of(resolution, true)
+    let side = side_of(near.face, far.face)
+    let beyond = across(far, side_of(far.face, near.face), reach / 2)
+    let (near_i, near_j) = axes(near.at)
+    let (far_i, far_j) = axes(beyond.at)
+    let near_height = height_towards(side, near_i, near_j)
+    let far_height = height_towards(side, far_i, far_j)
+    assert near_height < reach
+    assert far_height > reach
+    // Whole numbers below 2^53 up to the finest resolution, so only the divisions round.
+    let i = near_i * (far_height - reach) + far_i * (reach - near_height)
+    let j = near_j * (far_height - reach) + far_j * (reach - near_height)
+    let whole = (far_height - near_height).to_f64()
+    project(plane_of(near.face, resolution), i.to_f64() / whole, j.to_f64() / whole)
+}
+
+/// How far a place is towards a side of its face, which is at the reach of the face.
+@inline
+fn height_towards(side: u64, i: i64, j: i64) -> i64 {
+    match side {
+        1 => i + j
+        2 => i - 2 * j
+        _ => j - 2 * i
+    }
+}
+
+// Between the sphere and the plane that touches it at the centre of a face.
+
+/// The point of space at the centre of a face, and the steps along the axes of the grid of corners.
+struct Plane {
+    origin: [f64; 3]
+    step_i: [f64; 3]
+    step_j: [f64; 3]
+}
+
+/// The plane of a face with the grid of the corners of a resolution.
+@inline
+fn plane_of(face: u64, resolution: u64) -> Plane {
+    let step = 2.0 * SPACING_ROOT / reach_of(resolution + resolution % 2, true).to_f64()
+    let frame = 9 * face
+    let plane = Plane { origin: [0.0; 3], step_i: [0.0; 3], step_j: [0.0; 3] }
+    for at in 0..3 {
+        plane.origin[at] = FACE_FRAMES[frame + at]
+        plane.step_i[at] = step * FACE_FRAMES[frame + 3 + at]
+        plane.step_j[at] = step * std.f64.fma(HALF_SQRT3, FACE_FRAMES[frame + 6 + at], -0.5 * FACE_FRAMES[frame + 3 + at])
+    }
+    plane
+}
+
+/// The longitude and latitude, in degrees, of two places in the grid of the corners. A place on the plane
+/// is seen from the centre of the sphere in the same direction as its place on the sphere.
+@inline
+fn project_pair(plane: Plane, i: simd<f64, 2>, j: simd<f64, 2>) -> (simd<f64, 2>, simd<f64, 2>) {
+    let x = coordinate(plane, 0, i, j)
+    let y = coordinate(plane, 1, i, j)
+    let z = coordinate(plane, 2, i, j)
+    (angles(y, x), angles(z, std.simd.f64x2.sqrt(std.simd.f64x2.fma(x, x, y * y))))
+}
+
+@inline
+fn coordinate(plane: Plane, axis: u64, i: simd<f64, 2>, j: simd<f64, 2>) -> simd<f64, 2> {
+    let along = std.simd.f64x2.fma(i, std.simd.f64x2.splat(plane.step_i[axis]), std.simd.f64x2.splat(plane.origin[axis]))
+    std.simd.f64x2.fma(j, std.simd.f64x2.splat(plane.step_j[axis]), along)
+}
+
+fn project(plane: Plane, i: f64, j: f64) -> Point {
+    let (longitudes, latitudes) = project_pair(plane, std.simd.f64x2.splat(i), std.simd.f64x2.splat(j))
+    Point { x: std.simd.f64x2.lane(longitudes, 0), y: std.simd.f64x2.lane(latitudes, 0) }
+}
+
+@inline
+fn dot(a: [f64; 3], at: u64) -> f64 {
+    std.f64.fma(a[0], FACE_FRAMES[at], std.f64.fma(a[1], FACE_FRAMES[at + 1], a[2] * FACE_FRAMES[at + 2]))
+}
+
+fn closest_face(vector: [f64; 3]) -> u64 {
+    let best: u64 = 0
+    let best_cosine: f64 = -2.0
+    for face in 0..20 {
+        let cosine = dot(vector, 9 * face)
+        if cosine > best_cosine {
+            best = face
+            best_cosine = cosine
+        }
+    }
+    best
+}
+
+/// The hexagon that holds the point of a face's plane in the direction of a vector.
+fn hexagon_at(vector: [f64; 3], face: u64, resolution: u64) -> Ijk {
+    // In cells of an even resolution, 3 steps of the grid of corners each.
+    let cells = reach_of(resolution + resolution % 2, true).to_f64() / (6.0 * SPACING_ROOT * dot(vector, 9 * face))
+    let j = cells * dot(vector, 9 * face + 6) / HALF_SQRT3
+    let i = std.f64.fma(cells, dot(vector, 9 * face + 3), 0.5 * j)
+    if resolution % 2 == 0 { return nearest(i, j) }
+    // Back over the aperture 7 step of `corner_grid`.
+    nearest((2.0 * i + j) / 7.0, (3.0 * j - i) / 7.0)
+}
+
+/// The hexagon around a place between the grid's points: each of three coordinates that sum to 0 is
+/// rounded, and the one furthest from a whole number gives way.
+fn nearest(i: f64, j: f64) -> Ijk {
+    let across = j - i
+    let whole_i = i.round()
+    let whole_j = j.round()
+    let whole_across = across.round()
+    let miss_i = (i - whole_i).abs()
+    let miss_j = (j - whole_j).abs()
+    let miss_across = (across - whole_across).abs()
+    if miss_i > miss_j && miss_i > miss_across {
+        whole_i = whole_j - whole_across
+    } else if miss_j > miss_across {
+        whole_j = whole_i + whole_across
+    }
+    on_three_axes(whole_i.to_i64(), whole_j.to_i64())
+}

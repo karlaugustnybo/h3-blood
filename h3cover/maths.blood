@@ -1,0 +1,75 @@
+// Angles in degrees from plain IEEE operations and fused multiply-adds, which every supported platform
+// rounds alike. A system's mathematics library does not: the last bit differs between macOS and Linux,
+// and it decides whether a corner touches. The polynomials were fitted by python/fit_maths.py.
+namespace h3cover
+
+const DEGREES_PER_RADIAN: f64 = 57.29577951308232
+const RADIANS_PER_DEGREE: f64 = 0.017453292519943295
+/// The tangent of 22.5 degrees.
+const TANGENT_EIGHTH: f64 = 0.41421356237309503
+
+const ARCTANGENT: [f64; 11] = [
+    -19.09859317102744, 11.459155902613896, -8.185111358410953, 6.3661976687153565
+    -5.208704641212319, 4.407296283258469, -3.8184832563217643, 3.356467496417897
+    -2.913724060247405, 2.247739086476994, -1.0986697604015883
+]
+const SINE: [f64; 7] = [
+    -8.86096155701298e-07, 1.3496016231632548e-11, -9.788384861615371e-17, 4.141267416558895e-22
+    -1.1468200789663287e-27, 2.239296537760236e-33, -3.222649746182498e-39
+]
+const COSINE: [f64; 8] = [
+    -0.0001523087098933543, 3.866323851562994e-09, -3.925831985743093e-14, 2.1354943035942026e-19
+    -7.227875162150038e-25, 1.66798217533025e-30, -2.791645328122285e-36, 3.514921441095061e-42
+]
+
+/// The angles of two vectors from the x axis, in degrees from -180 to 180. At most one of the x and y
+/// of a vector may be zero.
+@inline
+pub fn angles(y: simd<f64, 2>, x: simd<f64, 2>) -> simd<f64, 2> {
+    let zero = std.simd.f64x2.splat(0.0)
+    let high = std.simd.f64x2.select(y < zero, -y, y)
+    let wide = std.simd.f64x2.select(x < zero, -x, x)
+    let steep = high > wide
+    let low = std.simd.f64x2.select(steep, wide, high)
+    let long = std.simd.f64x2.select(steep, high, wide)
+    // Above 22.5 degrees the angle is measured from 45 degrees, so the tangent t is small.
+    let turned = low > long * std.simd.f64x2.splat(TANGENT_EIGHTH)
+    let t = std.simd.f64x2.select(turned, low - long, low) / std.simd.f64x2.select(turned, low + long, long)
+    let square = t * t
+    let sum = std.simd.f64x2.splat(ARCTANGENT[10])
+    sum = std.simd.f64x2.fma(sum, square, std.simd.f64x2.splat(ARCTANGENT[9]))
+    sum = std.simd.f64x2.fma(sum, square, std.simd.f64x2.splat(ARCTANGENT[8]))
+    sum = std.simd.f64x2.fma(sum, square, std.simd.f64x2.splat(ARCTANGENT[7]))
+    sum = std.simd.f64x2.fma(sum, square, std.simd.f64x2.splat(ARCTANGENT[6]))
+    sum = std.simd.f64x2.fma(sum, square, std.simd.f64x2.splat(ARCTANGENT[5]))
+    sum = std.simd.f64x2.fma(sum, square, std.simd.f64x2.splat(ARCTANGENT[4]))
+    sum = std.simd.f64x2.fma(sum, square, std.simd.f64x2.splat(ARCTANGENT[3]))
+    sum = std.simd.f64x2.fma(sum, square, std.simd.f64x2.splat(ARCTANGENT[2]))
+    sum = std.simd.f64x2.fma(sum, square, std.simd.f64x2.splat(ARCTANGENT[1]))
+    sum = std.simd.f64x2.fma(sum, square, std.simd.f64x2.splat(ARCTANGENT[0]))
+    let angle = std.simd.f64x2.fma(t, std.simd.f64x2.splat(DEGREES_PER_RADIAN), t * square * sum)
+    angle = std.simd.f64x2.select(turned, angle + std.simd.f64x2.splat(45.0), angle)
+    angle = std.simd.f64x2.select(steep, std.simd.f64x2.splat(90.0) - angle, angle)
+    angle = std.simd.f64x2.select(x < zero, std.simd.f64x2.splat(180.0) - angle, angle)
+    std.simd.f64x2.select(y < zero, -angle, angle)
+}
+
+/// The sine and cosine of a finite angle in degrees.
+pub fn sine_cosine(degrees: f64) -> (f64, f64) {
+    let quarter = (degrees / 90.0).round()
+    // Exact, as the result is a multiple of the last bit of `degrees` and at most 45.
+    let rest = std.f64.fma(quarter, -90.0, degrees)
+    let square = rest * rest
+    let sine = SINE[6]
+    let cosine = COSINE[7]
+    for at in 0..6 { sine = std.f64.fma(sine, square, SINE[5 - at]) }
+    for at in 0..7 { cosine = std.f64.fma(cosine, square, COSINE[6 - at]) }
+    sine = std.f64.fma(rest, RADIANS_PER_DEGREE, rest * square * sine)
+    cosine = std.f64.fma(square, cosine, 1.0)
+    match (quarter - 4.0 * (quarter / 4.0).floor()).to_i64() {
+        0 => (sine, cosine)
+        1 => (cosine, -sine)
+        2 => (-sine, -cosine)
+        _ => (-cosine, sine)
+    }
+}

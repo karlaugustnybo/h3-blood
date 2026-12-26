@@ -1,0 +1,471 @@
+// Polygons with holes and several components: reading, unwrapping over the date line and validation.
+namespace h3cover
+
+pub const POINTS_MAX: u64 = 1 << 24
+/// Longitudes may lie in a neighbouring copy of the world, as unwrapped rings do.
+pub const LONGITUDE_MAX: f64 = 540.0
+/// Making a ring continuous can take it further. Within this limit the copies of an edge that can meet
+/// the ring of a cell, itself within -540..540, are at most `TURNS_MAX` turns away.
+const LONGITUDE_UNWRAPPED_MAX: f64 = 900.0
+/// Bounds the validation of shapes whose edges mostly overlap each other's boxes.
+const PAIR_CHECKS_MAX: u64 = 1 << 30
+/// No ring, for `position`.
+const RING_NONE: u64 = 0xffffffffffffffff
+
+@derive(Copy, Eq, Show)
+pub enum ShapeError {
+    /// Offsets that do not start at 0, do not ascend or do not end at the end.
+    BadLayout
+    Empty
+    TooLarge
+    /// Not finite, a latitude outside -90..90 or a longitude outside -540..540.
+    BadCoordinate
+    OpenRing
+    /// A ring with fewer than three different points in a row.
+    TooFewPoints
+    /// Edges that cross or share a stretch, a ring that touches itself, a hole outside its outer ring,
+    /// or components or holes inside each other.
+    Invalid
+    /// A ring over the date line that is not valid once its longitudes are made continuous, or that
+    /// then leaves -900..900.
+    BadUnwrap
+    TooComplex
+}
+
+/// Closed rings: ring r has the points ring_offsets[r]..ring_offsets[r + 1], the last equal to the first,
+/// and component c the rings component_offsets[c]..component_offsets[c + 1], its outer ring first.
+/// No point is repeated in a row, so edge e goes from point e to point e + 1.
+struct Rings {
+    points: Vec<Point>
+    ring_offsets: Vec<u64>
+    component_offsets: Vec<u64>
+}
+
+/// A checked shape.
+pub struct Shape {
+    priv rings: Rings
+    priv runs: Runs
+}
+
+/// Check a shape in the layout of `Rings`, and make it continuous over the date line. Three kinds of
+/// invalid shape are not detected: rings that cross each other exactly at a vertex, holes that cut the
+/// inside in two by touching, and rings whose place cannot be told because all their points are on other
+/// rings.
+pub fn shape(points: [Point], ring_offsets: [u64], component_offsets: [u64]) -> Shape fails { ShapeError } {
+    check_layout(points.len(), ring_offsets, component_offsets)?
+    let rings = Rings { points: Vec.with_capacity(points.len()), ring_offsets: Vec.with_capacity(ring_offsets.len()), component_offsets: Vec.with_capacity(component_offsets.len()) }
+    for offset in component_offsets { rings.component_offsets.push(offset) }
+    rings.ring_offsets.push(0)
+    let jumping = false
+    for ring in 0..ring_offsets.len() - 1 {
+        if read_ring(points, ring_offsets[ring], ring_offsets[ring + 1], mut rings)? { jumping = true }
+    }
+    let runs = runs_of(rings)
+    if !is_valid(rings, runs)? { fail .Invalid }
+    if !jumping { return Shape { rings: rings, runs: runs } }
+    unwrapped(move rings, move runs)?
+}
+
+fn check_layout(points: u64, ring_offsets: [u64], component_offsets: [u64]) fails { ShapeError } {
+    if points > POINTS_MAX { fail .TooLarge }
+    check_offsets(ring_offsets, points)?
+    check_offsets(component_offsets, ring_offsets.len() - 1)?
+    if component_offsets.len() == 1 { fail .Empty }
+    for at in 1..component_offsets.len() { if component_offsets[at - 1] == component_offsets[at] { fail .BadLayout } }
+}
+
+fn check_offsets(offsets: [u64], end: u64) fails { ShapeError } {
+    if offsets.len() == 0 || offsets[0] != 0 || offsets[offsets.len() - 1] != end { fail .BadLayout }
+    for at in 1..offsets.len() { if offsets[at - 1] > offsets[at] { fail .BadLayout } }
+}
+
+/// Copy a closed ring without its repeated points. Returns whether it has an edge longer than half a turn.
+fn read_ring(points: [Point], start: u64, end: u64, mut rings: Rings) -> bool fails { ShapeError } {
+    if end - start < 4 { fail .TooFewPoints }
+    if points[start] != points[end - 1] { fail .OpenRing }
+    let first = rings.points.len()
+    let previous = points[end - 1]
+    let jumping = false
+    for at in start..end {
+        let point = points[at]
+        // A comparison with a number that is not one is false.
+        if !(point.x.abs() <= LONGITUDE_MAX && point.y.abs() <= 90.0) { fail .BadCoordinate }
+        if (point.x - previous.x).abs() > 180.0 { jumping = true }
+        // A repeated point adds no edge.
+        if at == start || point != previous { rings.points.push(point) }
+        previous = point
+    }
+    if rings.points.len() - first < 4 { fail .TooFewPoints }
+    rings.ring_offsets.push(rings.points.len())
+    jumping
+}
+
+fn is_valid(rings: Rings, runs: Runs) -> bool fails { ShapeError } {
+    let touching: Vec<bool> = Vec.filled(rings.ring_offsets.len() - 1, false)
+    if !is_simple(rings, runs, mut touching)? { return false }
+    nests(rings, runs, touching)?
+}
+
+/// Whether every outer ring has the outside around it, and every hole the inside of its own outer ring. One
+/// point tells that of a ring apart from the others. A ring that touches another may cross it there, so
+/// all its points are looked at.
+fn nests(rings: Rings, runs: Runs, touching: [bool]) -> bool fails { ShapeError } {
+    // A single ring has nothing to be inside of.
+    if rings.ring_offsets.len() == 2 { return true }
+    let checks: u64 = 0
+    for component in 0..rings.component_offsets.len() - 1 {
+        let shell = rings.component_offsets[component]
+        for ring in shell..rings.component_offsets[component + 1] {
+            for at in rings.ring_offsets[ring]..rings.ring_offsets[ring + 1] - 1 {
+                let point = rings.points[at]
+                let band = band_of(runs, point.y)
+                checks += runs.offsets[band + 1] - runs.offsets[band]
+                if checks > PAIR_CHECKS_MAX { fail .TooComplex }
+                let place = position(rings, runs, point, ring, shell)
+                if place.on_edge { continue }
+                if place.inside != (ring != shell) || (ring != shell && !place.inside_own) { return false }
+                if !touching[ring] { break }
+            }
+        }
+    }
+    true
+}
+
+/// The box around a run, for the sweep of a band.
+struct Swept {
+    number: u64
+    west: f64
+    east: f64
+    south: f64
+    north: f64
+    /// Whether it has at most two edges.
+    short: bool
+    /// For a short run, its strip and the longitudes and latitudes of its first, middle, last and again last
+    /// point.
+    strip: Strip
+    x: [f64; 4]
+    y: [f64; 4]
+}
+
+@inline
+fn swept(rings: Rings, runs: Runs, number: u64) -> Swept {
+    let run = runs.all[number]
+    let first = rings.points[run.first]
+    let middle = rings.points[run.first + 1]
+    let last = rings.points[run.end]
+    Swept {
+        number: number, west: run.west, east: run.east, south: run.south, north: run.north, short: run.end <= run.first + 2, strip: strip_of(first, middle, last)
+        x: [first.x, middle.x, last.x, last.x], y: [first.y, middle.y, last.y, last.y]
+    }
+}
+
+/// The line through the ends of a short run, and how far its points lie to the right and left of it, as
+/// determinants with their rounding errors added.
+@derive(Copy)
+struct Strip {
+    x: f64
+    y: f64
+    dx: f64
+    dy: f64
+    right: f64
+    left: f64
+}
+
+@inline
+fn strip_of(first: Point, middle: Point, last: Point) -> Strip {
+    let dx = last.x - first.x
+    let dy = last.y - first.y
+    let doubt = 2.0 * DOUBT * (dx.abs() + dy.abs())
+    let turn = std.f64.fma(dx, middle.y - first.y, -dy * (middle.x - first.x))
+    Strip { x: first.x, y: first.y, dx: dx, dy: dy, right: lesser(turn, 0.0) - doubt, left: greater(turn, 0.0) + doubt }
+}
+
+/// Whether a short run is clearly beside the strip that another one is in. Long edges side by side have
+/// boxes that meet, and this tells most of them apart.
+@inline
+fn is_clearly_beside(strip: Strip, box: Swept) -> bool {
+    let x = std.simd.f64x4.load_slice(box.x, 0) - std.simd.f64x4.splat(strip.x)
+    let y = std.simd.f64x4.load_slice(box.y, 0) - std.simd.f64x4.splat(strip.y)
+    let turn = std.simd.f64x4.fma(std.simd.f64x4.splat(strip.dx), y, -std.simd.f64x4.splat(strip.dy) * x)
+    if std.simd.boolx4.bitmask(turn > std.simd.f64x4.splat(strip.left)) == 15 { return true }
+    std.simd.boolx4.bitmask(turn < std.simd.f64x4.splat(strip.right)) == 15
+}
+
+/// 2^-20 degrees.
+const LONGITUDE_STEP: f64 = 0.00000095367431640625
+
+/// A longitude as a whole number that keeps the order.
+@inline
+fn longitude_step(longitude: f64) -> u64 { ((longitude + 1200.0) / LONGITUDE_STEP).to_u64() }
+
+/// Whether no two edges conflict and no ring touches itself. Different rings may touch in points, and
+/// become marked in `touching`.
+fn is_simple(rings: Rings, runs: Runs, mut touching: Vec<bool>) -> bool fails { ShapeError } {
+    let checks: u64 = 0
+    let order: Vec<u64> = []
+    let boxes: Vec<Swept> = []
+    for band in 0..runs.offsets.len() - 1 {
+        // Sweep the band from west to east.
+        order.clear()
+        for at in runs.offsets[band]..runs.offsets[band + 1] {
+            order.push((longitude_step(runs.all[runs.members[at]].west) << 32) | runs.members[at])
+        }
+        sort_short(mut order)
+        boxes.clear()
+        for key in order {
+            let number = key & 0xffffffff
+            boxes.push(swept(rings, runs, number))
+        }
+        for at in 0..boxes.len() {
+            let box = boxes[at]
+            for next in at + 1..boxes.len() {
+                // They are in order only to a step.
+                if boxes[next].west > box.east + LONGITUDE_STEP { break }
+                checks += 1
+                if boxes[next].south > box.north || boxes[next].north < box.south { continue }
+                if box.short && boxes[next].short && (is_clearly_beside(box.strip, boxes[next]) || is_clearly_beside(boxes[next].strip, box)) { continue }
+                // Two runs can be in several bands together, but only one holds the south end of both.
+                if band_of(runs, if boxes[next].south > box.south { boxes[next].south } else { box.south }) != band { continue }
+                let other = boxes[next].number
+                if runs_conflict(rings, runs, std.num.min(box.number, other), std.num.max(box.number, other), mut touching, mut checks) { return false }
+            }
+            if checks > PAIR_CHECKS_MAX { fail .TooComplex }
+        }
+    }
+    true
+}
+
+/// Most bands hold a few runs, which insertion sorts fastest.
+fn sort_short(mut order: Vec<u64>) {
+    if order.len() > 24 {
+        std.Vec.sort_u64(mut order)
+        return
+    }
+    for at in 1..order.len() {
+        let value = order[at]
+        let place = at
+        while place > 0 && order[place - 1] > value {
+            order[place] = order[place - 1]
+            place -= 1
+        }
+        order[place] = value
+    }
+}
+
+/// Whether two runs, the first one earlier in the shape, have edges that conflict.
+fn runs_conflict(rings: Rings, runs: Runs, first: u64, second: u64, mut touching: Vec<bool>, mut checks: u64) -> bool {
+    let one = runs.all[first]
+    let two = runs.all[second]
+    let start = rings.ring_offsets[one.ring]
+    let end = rings.ring_offsets[one.ring + 1] - 1
+    if one.ring == two.ring {
+        // Runs that follow each other mostly go forward along one direction together.
+        if one.end == two.first && go_forward(rings.points, one.first, two.end) { return false }
+        if one.first == start && two.end == end && go_forward_around(rings.points, two, one) { return false }
+    }
+    if is_run_beside(strip_of_run(rings.points, one), rings.points, two) || is_run_beside(strip_of_run(rings.points, two), rings.points, one) { return false }
+    let near = [0u64; 12]
+    let count: u64 = 0
+    for edge in two.first..two.end {
+        if boxes_meet(rings.points[edge], rings.points[edge + 1], Point { x: one.west, y: one.south }, Point { x: one.east, y: one.north }) {
+            near[count] = edge
+            count += 1
+        }
+    }
+    checks += count * (one.end - one.first)
+    for edge in one.first..one.end {
+        let a = rings.points[edge]
+        let b = rings.points[edge + 1]
+        for at in 0..count {
+            let c = rings.points[near[at]]
+            let d = rings.points[near[at] + 1]
+            if !boxes_meet(a, b, c, d) { continue }
+            if one.ring != two.ring {
+                let found = contact(a, b, c, d)
+                if found == Contact.Conflict { return true }
+                if found != Contact.Apart {
+                    touching[one.ring] = true
+                    touching[two.ring] = true
+                }
+            } else if near[at] == edge + 1 {
+                // Neighbours share a point; they conflict only if one folds back over the other.
+                if folds(a, b, d) { return true }
+            } else if edge == start && near[at] + 1 == end {
+                if folds(c, d, b) { return true }
+            } else if contact(a, b, c, d) != Contact.Apart {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `strip_of` for a run of any length.
+fn strip_of_run(points: [Point], run: Run) -> Strip {
+    let a = points[run.first]
+    let dx = points[run.end].x - a.x
+    let dy = points[run.end].y - a.y
+    let strip = Strip { x: a.x, y: a.y, dx: dx, dy: dy, right: 0.0, left: 0.0 }
+    for at in run.first + 1..run.end {
+        let turn = turn_from(strip, points[at])
+        strip.right = lesser(strip.right, turn)
+        strip.left = greater(strip.left, turn)
+    }
+    let doubt = 2.0 * DOUBT * (dx.abs() + dy.abs())
+    strip.right -= doubt
+    strip.left += doubt
+    strip
+}
+
+@inline
+fn turn_from(strip: Strip, point: Point) -> f64 { std.f64.fma(strip.dx, point.y - strip.y, -strip.dy * (point.x - strip.x)) }
+
+/// `is_clearly_beside` for a run of any length.
+fn is_run_beside(strip: Strip, points: [Point], run: Run) -> bool {
+    let lowest: f64 = std.f64.INFINITY
+    let highest: f64 = -std.f64.INFINITY
+    for at in run.first..=run.end {
+        let turn = turn_from(strip, points[at])
+        lowest = lesser(lowest, turn)
+        highest = greater(highest, turn)
+        if lowest <= strip.left && highest >= strip.right { return false }
+    }
+    true
+}
+
+/// Whether all edges from one point to another go forward along the line between those.
+fn go_forward(points: [Point], first: u64, end: u64) -> bool {
+    let along = Point { x: points[end].x - points[first].x, y: points[end].y - points[first].y }
+    for at in first..end { if !goes_along(along, points[at], points[at + 1]) { return false } }
+    true
+}
+
+/// `go_forward` for the last run of a ring and its first one.
+fn go_forward_around(points: [Point], last: Run, first: Run) -> bool {
+    let along = Point { x: points[first.end].x - points[last.first].x, y: points[first.end].y - points[last.first].y }
+    for run in [last, first] { for at in run.first..run.end { if !goes_along(along, points[at], points[at + 1]) { return false } } }
+    true
+}
+
+fn folds(a: Point, b: Point, c: Point) -> bool {
+    if turn_sign(a, b, c) != 0 { return false }
+    if a.x != b.x { (a.x > b.x) == (c.x > b.x) } else { (a.y > b.y) == (c.y > b.y) }
+}
+
+// Unwrapping.
+
+/// The shape made continuous over the date line, component by component.
+fn unwrapped(move given: Rings, move runs: Runs) -> Shape fails { ShapeError } {
+    let target = Rings { points: [], ring_offsets: [0], component_offsets: [0] }
+    let changed = false
+    for component in 0..given.component_offsets.len() - 1 {
+        if unwrap_component(given, component, mut target)? { changed = true }
+    }
+    if !changed { return Shape { rings: given, runs: runs } }
+    let again = runs_of(target)
+    if !is_valid(target, again)? { fail .BadUnwrap }
+    Shape { rings: target, runs: again }
+}
+
+/// Add a component to `target`, continuous over the date line, and tell whether that changed it. A hole
+/// stays in the copy of the world that it is given in. In a shape that is valid as given that is right,
+/// unless the shape goes around the world and overlaps itself; the check of the finished shape refuses
+/// those.
+fn unwrap_component(given: Rings, component: u64, mut target: Rings) -> bool fails { ShapeError } {
+    let shell = given.component_offsets[component]
+    let end = given.component_offsets[component + 1]
+    let wraps = false
+    for ring in shell..end { if jumps(given, ring) > 0 { wraps = true } }
+    if wraps {
+        let outer = Rings { points: [], ring_offsets: [0], component_offsets: [0, 1] }
+        push_unwrapped(given, shell, mut outer)?
+        // A hole that leaves the limits is refused too, whatever its outer ring is like.
+        for ring in shell + 1..end { check_unwrapped(given, ring)? }
+        let touching: Vec<bool> = [false]
+        if is_simple(outer, runs_of(outer), mut touching)? {
+            for ring in shell..end { push_unwrapped(given, ring, mut target)? }
+            target.component_offsets.push(target.ring_offsets.len() - 1)
+            return true
+        }
+        if !closes_on_latitude(given, shell, end) { fail .BadUnwrap }
+    }
+    for ring in shell..end {
+        for at in given.ring_offsets[ring]..given.ring_offsets[ring + 1] { target.points.push(given.points[at]) }
+        target.ring_offsets.push(target.points.len())
+    }
+    target.component_offsets.push(target.ring_offsets.len() - 1)
+    false
+}
+
+/// The number of a ring's edges that are longer than half a turn, and so taken to cross the date line.
+fn jumps(rings: Rings, ring: u64) -> u64 {
+    let count: u64 = 0
+    for at in rings.ring_offsets[ring]..rings.ring_offsets[ring + 1] - 1 {
+        if (rings.points[at + 1].x - rings.points[at].x).abs() > 180.0 { count += 1 }
+    }
+    count
+}
+
+fn check_unwrapped(given: Rings, ring: u64) fails { ShapeError } {
+    let nowhere = Rings { points: [], ring_offsets: [0], component_offsets: [0] }
+    push_unwrapped(given, ring, mut nowhere)?
+}
+
+fn push_unwrapped(given: Rings, ring: u64, mut target: Rings) fails { ShapeError } {
+    let start = given.ring_offsets[ring]
+    let first = given.points[start]
+    let previous = first.x
+    target.points.push(first)
+    for at in start + 1..given.ring_offsets[ring + 1] {
+        let point = given.points[at]
+        // Both are within the limits, so this takes at most four steps.
+        while point.x - previous > 180.0 { point.x -= 360.0 }
+        while point.x - previous < -180.0 { point.x += 360.0 }
+        if point.x.abs() > LONGITUDE_UNWRAPPED_MAX { fail .BadUnwrap }
+        previous = point.x
+        target.points.push(point)
+    }
+    // A ring that winds around the world ends in another copy of its first point, and closes from there.
+    if previous != first.x { target.points.push(first) }
+    target.ring_offsets.push(target.points.len())
+}
+
+/// Whether an outer ring's one long edge follows a latitude on purpose, as in a polar cap or a range
+/// clipped at a latitude, so that the shape is right as given.
+fn closes_on_latitude(given: Rings, shell: u64, end: u64) -> bool {
+    if jumps(given, shell) != 1 { return false }
+    for ring in shell + 1..end { if jumps(given, ring) > 0 { return false } }
+    let first = given.points[given.ring_offsets[shell]]
+    let west = first.x
+    let east = first.x
+    let low = first.y
+    let high = first.y
+    let winding: f64 = 0.0
+    let start_latitude: f64 = 0.0
+    let end_latitude: f64 = 0.0
+    for at in given.ring_offsets[shell]..given.ring_offsets[shell + 1] - 1 {
+        let point = given.points[at]
+        let next = given.points[at + 1]
+        west = lesser(west, point.x)
+        east = greater(east, point.x)
+        low = lesser(low, point.y)
+        high = greater(high, point.y)
+        let step = next.x - point.x
+        if step.abs() > 180.0 {
+            start_latitude = point.y
+            end_latitude = next.y
+            // Edges of more than one and a half turns are beyond this exception.
+            step += if step > 0.0 { -360.0 } else { 360.0 }
+        }
+        winding += step
+    }
+    if start_latitude.abs() == 90.0 && start_latitude == end_latitude { return true }
+    if west < -180.0 || east > 180.0 { return false }
+    if !is_close(winding.abs(), 360.0, 0.00000001) || !is_close(start_latitude, end_latitude, 0.00000001) { return false }
+    is_close(start_latitude, low, 0.001) || is_close(start_latitude, high, 0.001)
+}
+
+/// Python's `math.isclose` with its default relative tolerance.
+fn is_close(a: f64, b: f64, tolerance: f64) -> bool {
+    (a - b).abs() <= greater(0.000000001 * greater(a.abs(), b.abs()), tolerance)
+}

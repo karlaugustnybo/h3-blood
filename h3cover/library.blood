@@ -1,0 +1,130 @@
+// The C interface. The caller owns every array, so nothing here outlives a call. Each entry answers
+// 0 or the number of the problem; a trap also answers 0, so read blood_last_trap_code after every call.
+// Points are longitude and latitude in degrees, one after the other.
+namespace h3cover.library
+
+/// The cell of `resolution` that holds each point.
+@export("h3cover_cells")
+pub fn cells_at(points: [f64], resolution: u64, mut cells: [u64]) -> u32 {
+    assert points.len() == 2 * cells.len()
+    try {
+        for at in 0..cells.len() { cells[at] = h3cover.cell_at(h3cover.Point { x: points[2 * at], y: points[2 * at + 1] }, resolution)? }
+        0
+    } catch { problem => problem_code(problem) }
+}
+
+@export("h3cover_centres")
+pub fn centres(cells: [u64], mut points: [f64]) -> u32 {
+    assert points.len() == 2 * cells.len()
+    try {
+        for at in 0..cells.len() {
+            let point = h3cover.centre(cells[at])?
+            points[2 * at] = point.x
+            points[2 * at + 1] = point.y
+        }
+        0
+    } catch { problem => problem_code(problem) }
+}
+
+/// Each cell's corners, in room for ten points per cell, and the number of them.
+@export("h3cover_boundaries")
+pub fn boundaries(cells: [u64], mut points: [f64], mut counts: [u64]) -> u32 {
+    assert points.len() == 20 * cells.len()
+    assert counts.len() == cells.len()
+    let ring = [h3cover.Point { x: 0.0, y: 0.0 }; 10]
+    try {
+        for at in 0..cells.len() {
+            counts[at] = h3cover.boundary(cells[at], mut ring)?
+            for corner in 0..counts[at] {
+                points[20 * at + 2 * corner] = ring[corner].x
+                points[20 * at + 2 * corner + 1] = ring[corner].y
+            }
+        }
+        0
+    } catch { problem => problem_code(problem) }
+}
+
+@export("h3cover_parents")
+pub fn parents(cells: [u64], resolution: u64, mut above: [u64]) -> u32 {
+    assert above.len() == cells.len()
+    try {
+        for at in 0..cells.len() { above[at] = h3cover.parent(cells[at], resolution)? }
+        0
+    } catch { problem => problem_code(problem) }
+}
+
+/// The cells within `radius` steps of each cell, ascending, in room for 3r(r + 1) + 1 per cell, and
+/// the number of them.
+@export("h3cover_disks")
+pub fn disks(cells: [u64], radius: u64, mut found: [u64], mut counts: [u64]) -> u32 {
+    assert radius <= h3cover.DISK_RADIUS_MAX
+    let room = 3 * radius * (radius + 1) + 1
+    assert found.len() == room * cells.len()
+    assert counts.len() == cells.len()
+    try {
+        for at in 0..cells.len() {
+            let disk = h3cover.disk(cells[at], radius)?
+            counts[at] = disk.len()
+            for number in 0..disk.len() { found[room * at + number] = disk[number] }
+        }
+        0
+    } catch { problem => problem_code(problem) }
+}
+
+priv fn problem_code(problem: h3cover.CellError) -> u32 {
+    match problem {
+        .BadCell => 1
+        .BadPoint => 2
+        .BadResolution => 3
+        .BadRadius => 4
+    }
+}
+
+/// The cells of `resolution` that a shape touches, ascending. Rings are closed; ring r has the points
+/// ring_offsets[r]..ring_offsets[r + 1], and component c the rings component_offsets[c]..
+/// component_offsets[c + 1], its outer ring first. `count` becomes the number of cells, of which only
+/// those that fit in `cells` are written.
+@export("h3cover_cover")
+pub fn cover(points: [f64], ring_offsets: [u64], component_offsets: [u64], resolution: u64, mut cells: [u64], mut count: [u64]) -> u32 {
+    assert count.len() == 1
+    assert points.len() % 2 == 0
+    let places: Vec<h3cover.Point> = Vec.with_capacity(points.len() / 2)
+    for at in 0..points.len() / 2 { places.push(h3cover.Point { x: points[2 * at], y: points[2 * at + 1] }) }
+    cover_places(places, ring_offsets, component_offsets, resolution, mut cells, mut count)
+}
+
+/// `h3cover_cover` for a polygon or multipolygon as well-known binary.
+@export("h3cover_cover_wkb")
+pub fn cover_wkb(bytes: [u8], resolution: u64, mut cells: [u64], mut count: [u64]) -> u32 {
+    assert count.len() == 1
+    try {
+        let layout = h3cover.layout_of_wkb(bytes)?
+        cover_places(layout.points, layout.ring_offsets, layout.component_offsets, resolution, mut cells, mut count)
+    } catch {
+        h3cover.WkbError.TooMany => 7
+        h3cover.WkbError.BadBytes => 14
+        h3cover.WkbError.NotPolygon => 15
+    }
+}
+
+priv fn cover_places(places: [h3cover.Point], ring_offsets: [u64], component_offsets: [u64], resolution: u64, mut cells: [u64], mut count: [u64]) -> u32 {
+    try {
+        let shape = h3cover.shape(places, ring_offsets, component_offsets)?
+        count[0] = h3cover.cover(shape, resolution, mut cells)?
+        0
+    } catch {
+        h3cover.CellError.BadCell => 1
+        h3cover.CellError.BadPoint => 2
+        h3cover.CellError.BadResolution => 3
+        h3cover.CellError.BadRadius => 4
+        h3cover.ShapeError.BadLayout => 5
+        h3cover.ShapeError.Empty => 6
+        h3cover.ShapeError.TooLarge => 7
+        h3cover.ShapeError.BadCoordinate => 8
+        h3cover.ShapeError.OpenRing => 9
+        h3cover.ShapeError.TooFewPoints => 10
+        h3cover.ShapeError.Invalid => 11
+        h3cover.ShapeError.BadUnwrap => 12
+        h3cover.ShapeError.TooComplex => 13
+    }
+}

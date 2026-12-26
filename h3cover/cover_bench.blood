@@ -1,0 +1,60 @@
+// Shapes like those of python/bench.py, for `blood bench` and `blood profile`. They need no Python, and
+// their numbers do not include the call.
+namespace h3cover.cover_bench
+
+/// A ring around 20, 10 whose corners lie at random distances of 0.35 to 1 times `size`, closed.
+fn star(size: f64, corners: u64) -> Vec<h3cover.Point> {
+    let ring: Vec<h3cover.Point> = Vec.with_capacity(corners + 1)
+    let state: u64 = 1
+    for at in 0..corners {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let radius = size * (0.35 + 0.65 * (state >> 40).to_f64() / 16777216.0)
+        push(mut ring, radius, 360.0 * at.to_f64() / corners.to_f64())
+    }
+    ring.push(ring[0])
+    ring
+}
+
+/// A ring with bays of three sizes, whose corners follow each other closely as on a real coast, closed.
+fn coast(size: f64, corners: u64) -> Vec<h3cover.Point> {
+    let ring: Vec<h3cover.Point> = Vec.with_capacity(corners + 1)
+    for at in 0..corners {
+        let turn = 360.0 * at.to_f64() / corners.to_f64()
+        let bays: f64 = 1.0
+        for (count, depth) in [(3.0f64, 0.2f64), (17.0, 0.05), (151.0, 0.01)] {
+            let (wave, _) = h3cover.sine_cosine((turn * count) % 360.0 - 180.0)
+            bays += depth * wave
+        }
+        push(mut ring, size * bays, turn)
+    }
+    ring.push(ring[0])
+    ring
+}
+
+fn push(mut ring: Vec<h3cover.Point>, radius: f64, turn: f64) {
+    let (sine, cosine) = h3cover.sine_cosine(turn - 180.0)
+    ring.push(h3cover.Point { x: 20.0 + radius * cosine, y: 10.0 + radius * sine })
+}
+
+/// Time the check and the cover of one ring at resolution 7. Returns the number of its cells.
+fn run(mut b: std.perf.Bencher, ring: [h3cover.Point]) -> u64 {
+    let cells: Vec<u64> = Vec.filled(400000, 0)
+    let count: Result<u64, bool> = .Err(true)
+    while b.step() { count = cells_of(ring, mut cells) }
+    // A refused shape would time nothing.
+    match count {
+        .Ok(number) => number
+        .Err(_) => { assert false; 0 }
+    }
+}
+
+fn cells_of(ring: [h3cover.Point], mut cells: [u64]) -> Result<u64, bool> {
+    try { .Ok(h3cover.cover(h3cover.shape(ring, [0, ring.len()], [0, 1])?, 7, mut cells)?) } catch { _ => .Err(true) }
+}
+
+pub fn bench_tiny(mut b: std.perf.Bencher) -> u64 { run(mut b, star(0.02, 12)) }
+pub fn bench_small(mut b: std.perf.Bencher) -> u64 { run(mut b, star(0.3, 40)) }
+pub fn bench_spikes(mut b: std.perf.Bencher) -> u64 { run(mut b, star(0.3, 2000)) }
+pub fn bench_medium(mut b: std.perf.Bencher) -> u64 { run(mut b, star(2.0, 300)) }
+pub fn bench_large(mut b: std.perf.Bencher) -> u64 { run(mut b, star(10.0, 12)) }
+pub fn bench_coast(mut b: std.perf.Bencher) -> u64 { run(mut b, coast(6.0, 100000)) }

@@ -1,0 +1,224 @@
+// Which cells the edges of a shape touch.
+//
+// Nearly every edge starts inside a plain tile, and leaves it through the inside of one side or not at all.
+// Then it touches just the tiles that it passes through, and the next tile is over that side. Where it is
+// not so clear, because an edge passes close to a corner or a tile is not plain, the tiles around are
+// tested exactly, with their neighbours if they are touched.
+namespace h3cover
+
+/// The most whole turns between a shape and the copy of the world that a cell is in.
+const TURNS_MAX: i64 = 3
+/// No side: a line that misses a hexagon has neither an entry nor an exit.
+const SIDE_NONE: u64 = 6
+
+/// An edge in one copy of the world.
+@derive(Copy)
+struct Segment {
+    a: Point
+    b: Point
+}
+
+/// A tile to test against an edge that is moved by whole turns.
+@derive(Copy)
+struct Visit {
+    tile: u64
+    turn: i64
+}
+
+/// Mark the tiles that share a point with the edges of the closed rings.
+fn walk(rings: Rings, mut tiles: Tiles) {
+    let visits: Vec<Visit> = []
+    for ring in 0..rings.ring_offsets.len() - 1 {
+        // The plain tile that the edge starts inside of, if one is known, and the turns of the edge there.
+        let current = TILE_NONE
+        let turn: i64 = 0
+        for edge in rings.ring_offsets[ring]..rings.ring_offsets[ring + 1] - 1 {
+            if current == TILE_NONE {
+                turn = -(rings.points[edge].x / 360.0).round().to_i64()
+                current = start(mut tiles, moved(rings, edge, turn).a)
+            }
+            if current != TILE_NONE { current = follow(mut tiles, current, moved(rings, edge, turn)) }
+            if current == TILE_NONE { search(rings, edge, mut tiles, mut visits) }
+        }
+    }
+}
+
+/// The sum is rounded once.
+@inline
+fn moved(rings: Rings, edge: u64, turn: i64) -> Segment {
+    let offset = 360.0 * turn.to_f64()
+    let a = rings.points[edge]
+    let b = rings.points[edge + 1]
+    Segment { a: Point { x: a.x + offset, y: a.y }, b: Point { x: b.x + offset, y: b.y } }
+}
+
+/// The plain tile that a point is well inside of, if there is one.
+fn start(mut tiles: Tiles, point: Point) -> u64 {
+    let number = tile_of(mut tiles, cell_at_unchecked(point, tiles.resolution))
+    if tiles.all[number].plain && holds_point(tiles.all[number].corners, point) { number } else { TILE_NONE }
+}
+
+/// Whether a point is inside a plain tile by more than the rounding error.
+@inline
+fn holds_point(corners: [f64; 14], point: Point) -> bool {
+    let x = std.simd.f64x2.splat(point.x)
+    let y = std.simd.f64x2.splat(point.y)
+    for pair in 0..3 {
+        let from_x = std.simd.f64x2.load_slice(corners, 2 * pair)
+        let from_y = std.simd.f64x2.load_slice(corners, 2 * pair + 7)
+        let dx = std.simd.f64x2.load_slice(corners, 2 * pair + 1) - from_x
+        let dy = std.simd.f64x2.load_slice(corners, 2 * pair + 8) - from_y
+        let above = std.simd.f64x2.fma(dx, y - from_y, -dy * (x - from_x))
+        let doubt = std.simd.f64x2.splat(DOUBT) * (std.simd.f64x2.abs(dx) + std.simd.f64x2.abs(dy))
+        if std.simd.boolx2.bitmask(above > doubt) != 3 { return false }
+    }
+    true
+}
+
+/// Mark the tiles from the one that an edge starts inside of to the one that it ends inside of, and return
+/// that. Returns `TILE_NONE` if the way is not clear; then the edge has to be searched for.
+@inline
+fn follow(mut tiles: Tiles, from: u64, edge: Segment) -> u64 {
+    let number = from
+    // An edge that does not turn passes a tile only once.
+    loop {
+        tiles.all[number].touched = true
+        if holds_point(tiles.all[number].corners, edge.b) { return number }
+        let exit = crossed_sides(tiles.all[number].corners, edge) >> 4
+        if exit >= SIDE_NONE { return TILE_NONE }
+        if !(height(tiles.all[number].corners, exit, edge.b) < -height_doubt(tiles.all[number].corners, exit)) { return TILE_NONE }
+        let next = over_side(mut tiles, number, exit)
+        if next == TILE_NONE { return TILE_NONE }
+        tiles.all[number].crossed = tiles.all[number].crossed ^ (1u64 << exit)
+        tiles.all[next].crossed = tiles.all[next].crossed ^ (1u64 << ((exit + 3) % 6))
+        number = next
+    }
+}
+
+/// The side where the line of an edge enters a plain tile, plus 16 times that where it leaves: both
+/// `SIDE_NONE` if it misses the tile, and 15 if it passes too close to a corner to tell.
+@inline
+fn crossed_sides(corners: [f64; 14], edge: Segment) -> u64 {
+    let dx = edge.b.x - edge.a.x
+    let dy = edge.b.y - edge.a.y
+    let doubt = std.simd.f64x2.splat(DOUBT * (dx.abs() + dy.abs()))
+    let left: u64 = 0
+    let right: u64 = 0
+    for pair in 0..3 {
+        let x = std.simd.f64x2.load_slice(corners, 2 * pair) - std.simd.f64x2.splat(edge.a.x)
+        let y = std.simd.f64x2.load_slice(corners, 2 * pair + 7) - std.simd.f64x2.splat(edge.a.y)
+        let turn = std.simd.f64x2.fma(std.simd.f64x2.splat(dx), y, -std.simd.f64x2.splat(dy) * x)
+        left = left | (std.simd.boolx2.bitmask(turn > doubt).to_u64() << (2 * pair))
+        right = right | (std.simd.boolx2.bitmask(turn < -doubt).to_u64() << (2 * pair))
+    }
+    if left | right != 63 { return 0xff }
+    CROSSED_SIDES[left]
+}
+
+/// For each set of corners on the left of a line, the side where it enters plus 16 times that where it
+/// leaves. The line leaves between a corner on its right and the next one on its left. Sets that no line
+/// makes of a convex hexagon count as unclear.
+const CROSSED_SIDES: [u64; 64] = [
+    0x66, 0x50, 0x01, 0x51, 0x12, 0xff, 0x02, 0x52, 0x23, 0xff, 0xff, 0xff, 0x13, 0xff, 0x03, 0x53
+    0x34, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x24, 0xff, 0xff, 0xff, 0x14, 0xff, 0x04, 0x54
+    0x45, 0x40, 0xff, 0x41, 0xff, 0xff, 0xff, 0x42, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x43
+    0x35, 0x30, 0xff, 0x31, 0xff, 0xff, 0xff, 0x32, 0x25, 0x20, 0xff, 0x21, 0x15, 0x10, 0x05, 0x66
+]
+
+/// Test the tiles around the start of an edge, and from each touched one go on to its neighbours.
+fn search(rings: Rings, edge: u64, mut tiles: Tiles, mut visits: Vec<Visit>) {
+    assert visits.len() == 0
+    let first = tile_of(mut tiles, cell_at_unchecked(rings.points[edge], tiles.resolution))
+    visit_all_copies(rings, edge, tiles, first, mut visits)
+    visit_neighbours(rings, edge, mut tiles, first, mut visits)
+    // Every tile is tested once per copy of the world.
+    while visits.try_pop() is .Some(visit) {
+        if !is_first_visit(mut tiles, visit, edge) { continue }
+        let segment = moved(rings, edge, visit.turn)
+        if tiles.all[visit.tile].plain && pass(mut tiles, visit, segment, mut visits) { continue }
+        if !tile_touches(tiles, visit.tile, segment) { continue }
+        tiles.all[visit.tile].touched = true
+        tiles.all[visit.tile].searched = true
+        visit_neighbours(rings, edge, mut tiles, visit.tile, mut visits)
+    }
+}
+
+fn is_first_visit(mut tiles: Tiles, visit: Visit, edge: u64) -> bool {
+    let copy = 1u64 << (visit.turn + TURNS_MAX).to_u64()
+    if tiles.all[visit.tile].edge != edge {
+        tiles.all[visit.tile].edge = edge
+        tiles.all[visit.tile].copies = 0
+    }
+    if tiles.all[visit.tile].copies & copy != 0 { return false }
+    tiles.all[visit.tile].copies = tiles.all[visit.tile].copies | copy
+    true
+}
+
+/// Test a plain tile where all is clear, and go on only over the sides that the edge crosses. Returns
+/// whether it was clear.
+fn pass(mut tiles: Tiles, visit: Visit, edge: Segment, mut visits: Vec<Visit>) -> bool {
+    let number = visit.tile
+    let sides = crossed_sides(tiles.all[number].corners, edge)
+    if sides == 0xff { return false }
+    let entry = sides & 15
+    let exit = sides >> 4
+    if entry == SIDE_NONE { return true }
+    let entry_doubt = height_doubt(tiles.all[number].corners, entry)
+    let exit_doubt = height_doubt(tiles.all[number].corners, exit)
+    let entry_a = height(tiles.all[number].corners, entry, edge.a)
+    let entry_b = height(tiles.all[number].corners, entry, edge.b)
+    let exit_a = height(tiles.all[number].corners, exit, edge.a)
+    let exit_b = height(tiles.all[number].corners, exit, edge.b)
+    if !(entry_a.abs() > entry_doubt && entry_b.abs() > entry_doubt && exit_a.abs() > exit_doubt && exit_b.abs() > exit_doubt) { return false }
+    // The edge ends before the tile, or starts after it.
+    if entry_b < 0.0 || exit_a < 0.0 { return true }
+    for (height_outside, side) in [(entry_a, entry), (exit_b, exit)] {
+        if height_outside > 0.0 { continue }
+        let next = over_side(mut tiles, number, side)
+        if next == TILE_NONE { return false }
+        visits.push(Visit { tile: next, turn: visit.turn })
+    }
+    tiles.all[number].touched = true
+    tiles.all[number].searched = true
+    true
+}
+
+fn visit_neighbours(rings: Rings, edge: u64, mut tiles: Tiles, number: u64, mut visits: Vec<Visit>) {
+    let cell = tiles.all[number].cell
+    for direction in 1..7 {
+        if neighbour(cell, direction) is .Some(near) {
+            let next = tile_of(mut tiles, near)
+            visit_all_copies(rings, edge, tiles, next, mut visits)
+        }
+    }
+}
+
+/// Visit a tile in every copy of the world where its box meets that of the edge.
+fn visit_all_copies(rings: Rings, edge: u64, tiles: Tiles, number: u64, mut visits: Vec<Visit>) {
+    let ring = [Point { x: 0.0, y: 0.0 }; 13]
+    let count = ring_of(tiles, number, mut ring)
+    let low = ring[0]
+    let high = ring[0]
+    for at in 1..count {
+        low = Point { x: lesser(low.x, ring[at].x), y: lesser(low.y, ring[at].y) }
+        high = Point { x: greater(high.x, ring[at].x), y: greater(high.y, ring[at].y) }
+    }
+    for turn in -TURNS_MAX..=TURNS_MAX {
+        let segment = moved(rings, edge, turn)
+        if boxes_meet(segment.a, segment.b, low, high) { visits.push(Visit { tile: number, turn: turn }) }
+    }
+}
+
+/// Whether an edge shares a point with a tile: it meets a side, or starts inside.
+fn tile_touches(tiles: Tiles, number: u64, edge: Segment) -> bool {
+    let ring = [Point { x: 0.0, y: 0.0 }; 13]
+    let count = ring_of(tiles, number, mut ring)
+    let inside = false
+    for at in 0..count {
+        let a = ring[at]
+        let b = ring[if at + 1 < count { at + 1 } else { 0 }]
+        if segments_meet(edge.a, edge.b, a, b) { return true }
+        if (a.y > edge.a.y) != (b.y > edge.a.y) && is_left(a, b, edge.a) == (b.y > a.y) { inside = !inside }
+    }
+    inside
+}

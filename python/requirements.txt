@@ -1,0 +1,5 @@
+h3==4.5.1
+h3ronpy==0.22.0
+mpmath==1.4.1
+numpy==2.5.5
+shapely==2.2.0

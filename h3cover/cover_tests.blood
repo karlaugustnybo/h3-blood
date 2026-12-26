@@ -1,0 +1,248 @@
+namespace h3cover.cover_tests
+
+// The comparisons with H3, h3o and GEOS are in python/check.py. These are the cases with an
+// answer that can be told without them.
+
+/// The cells of a shape given as closed rings; every component is one outer ring with its holes.
+fn cells(points: [f64], rings: [u64], components: [u64], resolution: u64) -> Vec<u64> fails { h3cover.ShapeError, h3cover.CellError } {
+    let corners: Vec<h3cover.Point> = []
+    for at in 0..points.len() / 2 { corners.push(h3cover.Point { x: points[2 * at], y: points[2 * at + 1] }) }
+    let shape = h3cover.shape(corners, rings, components)?
+    let none: Vec<u64> = []
+    let count = h3cover.cover(shape, resolution, mut none)?
+    let found: Vec<u64> = Vec.filled(count, 0)
+    let again = h3cover.cover(shape, resolution, mut found)?
+    assert again == count
+    found
+}
+
+fn problem(points: [f64], rings: [u64], components: [u64]) -> Option<h3cover.ShapeError> {
+    let corners: Vec<h3cover.Point> = []
+    for at in 0..points.len() / 2 { corners.push(h3cover.Point { x: points[2 * at], y: points[2 * at + 1] }) }
+    try { let _ = h3cover.shape(corners, rings, components)?; .None } catch { found => .Some(found) }
+}
+
+fn refuses(points: [f64], rings: [u64], components: [u64], expected: h3cover.ShapeError) -> bool {
+    problem(points, rings, components) == Option.Some(expected)
+}
+
+/// Whether the cells ascend without repeats.
+fn ascends(found: [u64]) -> bool {
+    for at in 1..found.len() { if found[at - 1] >= found[at] { return false } }
+    true
+}
+
+fn turn(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> i64 {
+    h3cover.turn_sign(h3cover.Point { x: ax, y: ay }, h3cover.Point { x: bx, y: by }, h3cover.Point { x: cx, y: cy })
+}
+
+test "a turn of less than the rounding error has the right sign" {
+    // Whole numbers of 2^-50 near 12 and 24, for which the sign can be told in whole numbers.
+    let unit: f64 = 1.0 / 1125899906842624.0
+    for i in 0..40 {
+        for j in 0..40 {
+            let x = i.to_i64() - 20
+            let y = j.to_i64() - 20
+            let expected: i64 = if y > x { 1 } else if y < x { -1 } else { 0 }
+            // In steps of 4 the sums below are exact.
+            let got = turn(12.0, 12.0, 24.0, 24.0, 0.5 + 4.0 * unit * x.to_f64(), 0.5 + 4.0 * unit * y.to_f64())
+            assert got == expected
+            assert turn(24.0, 24.0, 12.0, 12.0, 0.5 + 4.0 * unit * x.to_f64(), 0.5 + 4.0 * unit * y.to_f64()) == -expected
+        }
+    }
+}
+
+test "the whole world is every cell" {
+    let world: [f64; 22] = [-180.0, -90.0, -90.0, -90.0, 0.0, -90.0, 90.0, -90.0, 180.0, -90.0, 180.0, 90.0, 90.0, 90.0, 0.0, 90.0, -90.0, 90.0, -180.0, 90.0, -180.0, -90.0]
+    let found = cells(world, [0, 11], [0, 1], 3)?
+    // 2 + 120 * 7^3
+    assert found.len() == 41162
+    assert ascends(found)
+}
+
+test "a shape inside one cell gives that cell, also at the poles" {
+    for latitude in [90.0f64, -90.0, 10.0] {
+        let away: f64 = if latitude > 0.0 { -0.001 } else { 0.001 }
+        let found = cells([20.0, latitude, 20.001, latitude + away, 20.0, latitude + away, 20.0, latitude], [0, 4], [0, 1], 5)?
+        assert found.len() == 1
+        assert found[0] == h3cover.cell_at(h3cover.Point { x: 20.0003, y: latitude + 0.6 * away }, 5)?
+    }
+}
+
+test "a triangle that shares one corner with a cell touches it, and by a bit less does not" {
+    // A corner is shared by three cells. The triangle's other corners are far inside the first one.
+    let cell = h3cover.cell_at(h3cover.Point { x: 20.0, y: 10.0 }, 7)?
+    let ring = [h3cover.Point { x: 0.0, y: 0.0 }; 10]
+    let count = h3cover.boundary(cell, mut ring)?
+    assert count == 6
+    let centre = h3cover.centre(cell)?
+    for at in 0..count {
+        let corner = ring[at]
+        let after = ring[(at + 1) % count]
+        let inner = h3cover.Point { x: (centre.x + corner.x) / 2.0, y: (centre.y + corner.y) / 2.0 }
+        let aside = h3cover.Point { x: inner.x + 0.2 * (after.x - corner.x), y: inner.y + 0.2 * (after.y - corner.y) }
+        assert cells([corner.x, corner.y, inner.x, inner.y, aside.x, aside.y, corner.x, corner.y], [0, 4], [0, 1], 7)?.len() == 3
+        let short = h3cover.Point { x: corner.x + (centre.x - corner.x) * 0.0000000001, y: corner.y + (centre.y - corner.y) * 0.0000000001 }
+        assert cells([short.x, short.y, inner.x, inner.y, aside.x, aside.y, short.x, short.y], [0, 4], [0, 1], 7)?.len() == 1
+    }
+}
+
+test "a ring over the date line covers the same cells in either form" {
+    let jumping = cells([179.0, -1.0, -179.0, -1.0, -179.0, 1.0, 179.0, 1.0, 179.0, -1.0], [0, 5], [0, 1], 5)?
+    let continuous = cells([179.0, -1.0, 181.0, -1.0, 181.0, 1.0, 179.0, 1.0, 179.0, -1.0], [0, 5], [0, 1], 5)?
+    assert jumping.len() > 100
+    assert jumping == continuous
+}
+
+test "a ring that starts beyond the date line may leave the range of the input" {
+    // Found by comparing random shapes: the ring winds around the pole up to longitude 699.
+    let found = cells([339.3335700329939, 89.9917855490844, 425.0076123638769, 89.989051694126, 231.26883014435614, 89.98966471589249, 339.3335700329939, 89.9917855490844], [0, 4], [0, 1], 7)?
+    assert found.len() >= 3
+}
+
+test "every kind of bad shape is refused by name" {
+    let square: [f64; 10] = [0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0, 0.0, 0.0]
+    assert problem(square, [0, 5], [0, 1]) == Option.None
+    assert refuses(square, [0, 4], [0, 1], .BadLayout)
+    assert refuses(square, [0, 5], [0, 1, 1], .BadLayout)
+    assert refuses([], [0], [0], .Empty)
+    assert refuses([0.0, 0.0, 4.0, 0.0, 4.0, 90.1, 0.0, 0.0], [0, 4], [0, 1], .BadCoordinate)
+    assert refuses([0.0, 0.0, 540.1, 0.0, 4.0, 9.0, 0.0, 0.0], [0, 4], [0, 1], .BadCoordinate)
+    assert refuses([0.0, 0.0, std.f64.NAN, 0.0, 4.0, 9.0, 0.0, 0.0], [0, 4], [0, 1], .BadCoordinate)
+    assert refuses([0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0], [0, 4], [0, 1], .OpenRing)
+    assert refuses([0.0, 0.0, 4.0, 0.0, 4.0, 0.0, 0.0, 0.0], [0, 4], [0, 1], .TooFewPoints)
+    // A bow tie, and a square with a spike that has no width.
+    assert refuses([0.0, 0.0, 4.0, 4.0, 4.0, 0.0, 0.0, 4.0, 0.0, 0.0], [0, 5], [0, 1], .Invalid)
+    assert refuses([0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 4.0, 6.0, 4.0, 4.0, 0.0, 4.0, 0.0, 0.0], [0, 7], [0, 1], .Invalid)
+    // The first and third edges of this ring cross only once it is continuous over the date line.
+    assert refuses([179.0, 0.0, -179.0, 1.0, -179.5, 0.9, -179.5, -1.0, 179.0, -1.0, 179.0, 0.0], [0, 6], [0, 1], .BadUnwrap)
+}
+
+test "every triangle on a small grid is accepted, unless it is flat" {
+    // Neighbouring edges take a path of their own through the validity test, so this goes through all of
+    // its branches: level, upright and sloping edges in both directions, from every corner.
+    let accepted: u64 = 0
+    for number in 0..4096 {
+        // The six coordinates are the digits of the number to base 4.
+        let place = [0.0f64; 6]
+        let rest = number
+        for at in 0..6 {
+            place[at] = (rest % 4).to_f64()
+            rest /= 4
+        }
+        let flat = (place[2] - place[0]) * (place[5] - place[1]) == (place[3] - place[1]) * (place[4] - place[0])
+        let found = problem([place[0], place[1], place[2], place[3], place[4], place[5], place[0], place[1]], [0, 4], [0, 1])
+        assert found.is_none() != flat
+        if !flat { accepted += 1 }
+    }
+    assert accepted == 3096
+}
+
+/// A square of four degrees and one of one degree with its lower left corner at x, y.
+fn two_squares(x: f64, y: f64) -> [f64; 20] {
+    [0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0, 0.0, 0.0, x, y, x + 1.0, y, x + 1.0, y + 1.0, x, y + 1.0, x, y]
+}
+
+test "holes lie inside their outer ring and components apart" {
+    // The same second square as a hole, and as a component.
+    assert problem(two_squares(1.0, 1.0), [0, 5, 10], [0, 2]) == Option.None
+    assert refuses(two_squares(6.0, 1.0), [0, 5, 10], [0, 2], .Invalid)
+    assert refuses(two_squares(1.0, 1.0), [0, 5, 10], [0, 1, 2], .Invalid)
+    assert problem(two_squares(6.0, 1.0), [0, 5, 10], [0, 1, 2]) == Option.None
+    // Squares that share a corner are apart, and those that share a side are not.
+    assert problem(two_squares(4.0, 4.0), [0, 5, 10], [0, 1, 2]) == Option.None
+    assert refuses(two_squares(4.0, 1.0), [0, 5, 10], [0, 1, 2], .Invalid)
+}
+
+test "every hole lies in the outer ring of its own component" {
+    // The hole of the first component is in the second one.
+    let points: [f64; 28] = [
+        0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0, 0.0, 0.0
+        11.0, 1.0, 12.0, 1.0, 11.0, 2.0, 11.0, 1.0
+        10.0, 0.0, 14.0, 0.0, 14.0, 4.0, 10.0, 4.0, 10.0, 0.0
+    ]
+    assert refuses(points, [0, 5, 9, 14], [0, 2, 3], .Invalid)
+}
+
+test "rings that touch at a corner still have to lie on the right side" {
+    // The hole touches its outer ring with one corner, from the inside and from the outside.
+    let inside: [f64; 18] = [0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0, 0.0, 0.0, 0.0, 2.0, 1.0, 1.0, 1.0, 3.0, 0.0, 2.0]
+    let outside: [f64; 18] = [0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0, 0.0, 0.0, 0.0, 2.0, -1.0, 1.0, -1.0, 3.0, 0.0, 2.0]
+    assert problem(inside, [0, 5, 9], [0, 2]) == Option.None
+    assert refuses(outside, [0, 5, 9], [0, 2], .Invalid)
+    assert problem(outside, [0, 5, 9], [0, 1, 2]) == Option.None
+}
+
+test "a shape around a cell covers it, and a hole around it does not" {
+    let cell = h3cover.cell_at(h3cover.Point { x: 20.0, y: 10.0 }, 5)?
+    let centre = h3cover.centre(cell)?
+    let outer = ring_around(centre, 3.0)
+    let inner = ring_around(centre, 0.5)
+    let points: Vec<f64> = []
+    for value in outer { points.push(value) }
+    let whole = cells(points, [0, 5], [0, 1], 5)?
+    assert whole.contains(cell)
+    for value in inner { points.push(value) }
+    let holed = cells(points, [0, 5, 10], [0, 2], 5)?
+    assert !holed.contains(cell)
+    assert holed.len() < whole.len()
+    assert ascends(holed)
+}
+
+/// A closed square around a point.
+fn ring_around(centre: h3cover.Point, reach: f64) -> [f64; 10] {
+    let west = centre.x - reach
+    let east = centre.x + reach
+    let south = centre.y - reach
+    let north = centre.y + reach
+    [west, south, east, south, east, north, west, north, west, south]
+}
+
+test "sines and angles agree with each other and at round angles" {
+    for step in 0..=7200 {
+        let degrees = step.to_f64() / 10.0 - 360.0
+        let (sine, cosine) = h3cover.sine_cosine(degrees)
+        assert (sine * sine + cosine * cosine - 1.0).abs() < 0.0000000000000005
+        let found = std.simd.f64x2.lane(h3cover.angles(std.simd.f64x2.splat(sine), std.simd.f64x2.splat(cosine)), 0)
+        let turns = ((found - degrees) / 360.0).round()
+        assert (found - degrees - 360.0 * turns).abs() < 0.0000000000001
+    }
+    assert h3cover.sine_cosine(0.0) == (0.0, 1.0)
+    assert h3cover.sine_cosine(90.0).0 == 1.0
+    assert h3cover.sine_cosine(180.0).1 == -1.0
+}
+
+/// A triangle as well-known binary, with whole coordinates below 256 written in either byte order.
+fn triangle_bytes(big_endian: bool) -> Vec<u8> {
+    let bytes: Vec<u8> = [if big_endian { 0 } else { 1 }]
+    for value in [3u64, 1, 4] { push_number(mut bytes, value, 4, big_endian) }
+    for value in [0.0f64, 0.0, 4.0, 0.0, 0.0, 4.0, 0.0, 0.0] { push_number(mut bytes, value.to_bits(), 8, big_endian) }
+    bytes
+}
+
+fn push_number(mut bytes: Vec<u8>, value: u64, size: u64, big_endian: bool) {
+    for at in 0..size {
+        let place = if big_endian { size - 1 - at } else { at }
+        bytes.push(((value >> (8 * place)) & 255).to_u8())
+    }
+}
+
+fn bytes_problem(bytes: [u8]) -> Option<h3cover.WkbError> {
+    try { let _ = h3cover.layout_of_wkb(bytes)?; .None } catch { found => .Some(found) }
+}
+
+test "well-known binary is read in both byte orders and refused when damaged" {
+    for big_endian in [false, true] {
+        let bytes = triangle_bytes(big_endian)
+        let layout = h3cover.layout_of_wkb(bytes)?
+        assert layout.points.len() == 4
+        assert layout.points[1] == h3cover.Point { x: 4.0, y: 0.0 }
+        assert layout.ring_offsets == [0, 4]
+        assert layout.component_offsets == [0, 1]
+        for size in 0..bytes.len() { assert bytes_problem(bytes[0..size]) == Option.Some(.BadBytes) }
+        bytes.push(0)
+        assert bytes_problem(bytes) == Option.Some(.BadBytes)
+    }
+    // A point.
+    assert bytes_problem([1, 1, 0, 0, 0]) == Option.Some(.NotPolygon)
+}

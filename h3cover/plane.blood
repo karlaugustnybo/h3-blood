@@ -1,0 +1,104 @@
+// Exact predicates on segments with straight sides in longitude and latitude.
+namespace h3cover
+
+/// The sign of the turn from a over b to c: positive for left, 0 for exactly on one line. The answer
+/// is exact unless a product underflows, which needs nonzero coordinates below about 1e-146.
+@inline
+pub fn turn_sign(a: Point, b: Point, c: Point) -> i64 {
+    let left = (a.x - c.x) * (b.y - c.y)
+    let right = (a.y - c.y) * (b.x - c.x)
+    let determinant = left - right
+    // Shewchuk's bound on the rounding error of the determinant.
+    let doubt = 0.00000000000000033306690738754716 * (left.abs() + right.abs())
+    if determinant > doubt { return 1 }
+    if -determinant > doubt { return -1 }
+    // Mostly c is one of the other points then.
+    if doubt == 0.0 { return 0 }
+    turn_sign_exact(a, b, c)
+}
+
+/// The determinant as six exact products, summed without rounding into parts that do not overlap.
+fn turn_sign_exact(a: Point, b: Point, c: Point) -> i64 {
+    let left = [a.x, -a.x, -c.x, -a.y, a.y, c.y]
+    let right = [b.y, c.y, b.y, b.x, c.x, b.x]
+    let parts = [0.0f64; 12]
+    let used: u64 = 0
+    for term in 0..6 {
+        let product = left[term] * right[term]
+        let error = std.f64.fma(left[term], right[term], -product)
+        for value in [error, product] {
+            // Add the value to every part from the smallest up, keeping each rounding error as a part.
+            let carry = value
+            for at in 0..used {
+                let sum = carry + parts[at]
+                let shadow = sum - carry
+                let lost = (carry - (sum - shadow)) + (parts[at] - shadow)
+                parts[at] = lost
+                carry = sum
+            }
+            parts[used] = carry
+            used += 1
+        }
+    }
+    // The largest part that is not zero outweighs all the smaller ones.
+    while used > 0 {
+        used -= 1
+        if parts[used] > 0.0 { return 1 }
+        if parts[used] < 0.0 { return -1 }
+    }
+    0
+}
+
+/// `turn_sign` for a point moved up by an infinitely small step and right by a still smaller one. Such
+/// a point is never on the line, so counts of crossings stay consistent wherever the point is.
+@inline
+pub fn is_left(a: Point, b: Point, point: Point) -> bool {
+    let sign = turn_sign(a, b, point)
+    if sign != 0 { return sign > 0 }
+    if a.x != b.x { return b.x > a.x }
+    b.y < a.y
+}
+
+/// How two segments meet: apart, sharing a point where neither passes through the other, or conflicting,
+/// which means that they cross or share a stretch.
+@derive(Copy, Eq, Show)
+pub enum Contact { Apart, Touch, Conflict }
+
+pub fn contact(a: Point, b: Point, c: Point, d: Point) -> Contact {
+    if !boxes_meet(a, b, c, d) { return .Apart }
+    let to_c = turn_sign(a, b, c)
+    let to_d = turn_sign(a, b, d)
+    if to_c * to_d > 0 { return .Apart }
+    let to_a = turn_sign(c, d, a)
+    let to_b = turn_sign(c, d, b)
+    if to_a * to_b > 0 { return .Apart }
+    if to_c == 0 && to_d == 0 {
+        // On one line, where boxes that meet in more than a point share a stretch.
+        let width = lesser(greater(a.x, b.x), greater(c.x, d.x)) - greater(lesser(a.x, b.x), lesser(c.x, d.x))
+        let height = lesser(greater(a.y, b.y), greater(c.y, d.y)) - greater(lesser(a.y, b.y), lesser(c.y, d.y))
+        return if width > 0.0 || height > 0.0 { .Conflict } else { .Touch }
+    }
+    if to_c != 0 && to_d != 0 && to_a != 0 && to_b != 0 { .Conflict } else { .Touch }
+}
+
+/// Whether two closed segments share a point.
+@inline
+pub fn segments_meet(a: Point, b: Point, c: Point, d: Point) -> bool {
+    if !boxes_meet(a, b, c, d) { return false }
+    if turn_sign(a, b, c) * turn_sign(a, b, d) > 0 { return false }
+    turn_sign(c, d, a) * turn_sign(c, d, b) <= 0
+}
+
+// The standard minimum and maximum also order numbers that are not one, which takes several branches.
+
+@inline(always)
+fn lesser(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+
+@inline(always)
+fn greater(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+@inline
+fn boxes_meet(a: Point, b: Point, c: Point, d: Point) -> bool {
+    if greater(a.x, b.x) < lesser(c.x, d.x) || greater(c.x, d.x) < lesser(a.x, b.x) { return false }
+    greater(a.y, b.y) >= lesser(c.y, d.y) && greater(c.y, d.y) >= lesser(a.y, b.y)
+}

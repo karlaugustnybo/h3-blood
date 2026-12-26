@@ -1,0 +1,214 @@
+// From the cells that the edges touch to all cells of a shape. The way goes down the hierarchy from the 122
+// base cells to the touched cells. A cell beside that way has no touched cell below it, so it is wholly
+// inside or outside with all its descendants, and one of its points tells which.
+namespace h3cover
+
+/// Children come in the order of their digits, so the cells come out ascending.
+const CHILDREN: u64 = 7
+/// The digits of the children around the centre one, each next to the one before, and the last to the first.
+const DIGITS_AROUND: [u64; 6] = [1, 5, 4, 6, 2, 3]
+
+/// Write the cells that touch the shape, ascending. `touched` has those of the tiles that its edges touch,
+/// ascending. Returns the number of cells; those beyond the room in `cells` are only counted.
+fn fill(shape: Shape, tiles: Tiles, touched: [u64], mut cells: [u64]) -> u64 {
+    let resolution = tiles.resolution
+    let found: u64 = 0
+    let first: u64 = 0
+    for base in 0..BASE_CELLS {
+        let cell = base_cell(base)
+        let end = first
+        while end < touched.len() && base_of(touched[end]) == base { end += 1 }
+        if first == end {
+            if is_large(shape, 0) && covers(shape, cell) { write_descendants(cell, resolution, mut cells, mut found) }
+        } else if resolution == 0 {
+            write_cell(cell, mut cells, mut found)
+        } else {
+            fill_below(shape, tiles, cell, touched, first, end, mut cells, mut found)
+        }
+        first = end
+    }
+    found
+}
+
+/// Write the cells below one that has the touched cells `first`..`end` below it. It calls itself once for
+/// each resolution at most.
+fn fill_below(shape: Shape, tiles: Tiles, cell: u64, touched: [u64], first: u64, end: u64, mut cells: [u64], mut found: u64) {
+    let resolution = tiles.resolution
+    let level = resolution_of(cell) + 1
+    let ends = [0u64; 8]
+    ends[0] = first
+    let clear: u64 = 0
+    for number in 0..CHILDREN {
+        ends[number + 1] = end_of_child(touched, ends[number], end, level, number)
+        if ends[number] == ends[number + 1] { clear = clear | (1u64 << number) }
+    }
+    let inside = if is_large(shape, level) { covered_children(shape, tiles, cell, clear) } else { 0 }
+    for number in 0..CHILDREN {
+        if (clear >> number) & 1 == 0 {
+            if level == resolution {
+                write_cell(touched[ends[number]], mut cells, mut found)
+            } else {
+                fill_below(shape, tiles, child(cell, number), touched, ends[number], ends[number + 1], mut cells, mut found)
+            }
+        } else if (inside >> number) & 1 == 1 {
+            write_descendants(child(cell, number), resolution, mut cells, mut found)
+        }
+    }
+}
+
+/// Where the touched cells below a child end, among those from `first` that are not below earlier ones.
+@inline
+fn end_of_child(touched: [u64], first: u64, end: u64, level: u64, number: u64) -> u64 {
+    let low = first
+    let high = end
+    while high - low > 8 {
+        let middle = low + (high - low) / 2
+        if digit(touched[middle], level) <= number { low = middle + 1 } else { high = middle }
+    }
+    while low < high && digit(touched[low], level) <= number { low += 1 }
+    low
+}
+
+/// Whether a shape is so high that a whole cell of a resolution may fit in it. The lowest cells of
+/// resolution 0 are more than 16 degrees high, and those of each next one about sqrt(7) times lower.
+fn is_large(shape: Shape, resolution: u64) -> bool {
+    let height = shape.runs.high - shape.runs.low
+    let height_min: f64 = 100.0
+    for _ in 0..resolution { height_min /= 7.0 }
+    height * height > height_min
+}
+
+/// Which of the children without touched cells are inside. Two of them next to each other are alike, as
+/// no edge passes between them.
+fn covered_children(shape: Shape, tiles: Tiles, cell: u64, clear: u64) -> u64 {
+    if clear == 0 { return 0 }
+    let inside: u64 = 0
+    if is_pentagon(cell) {
+        for number in 0..CHILDREN {
+            if number != 1 && (clear >> number) & 1 == 1 && covers(shape, child(cell, number)) { inside = inside | (1u64 << number) }
+        }
+        return inside
+    }
+    let leaf = resolution_of(cell) + 1 == tiles.resolution
+    // The centre is next to all others.
+    if clear & 1 == 1 {
+        let beside: u64 = 1
+        while (clear >> beside) & 1 == 1 { beside += 1 }
+        let all = if leaf { covers_beside(shape, tiles, cell, 0, beside, 7 - beside) } else { covers(shape, child(cell, 0)) }
+        return if all { clear } else { 0 }
+    }
+    let known = false
+    let last = false
+    // Start after a touched child if there is one, so that no group is cut in two.
+    let start: u64 = 0
+    for at in 0..6 { if (clear >> DIGITS_AROUND[at]) & 1 == 0 { start = at } }
+    for step in 0..6 {
+        let number = DIGITS_AROUND[(start + step) % 6]
+        if (clear >> number) & 1 == 0 {
+            known = false
+            continue
+        }
+        if !known { last = if leaf { covers_beside(shape, tiles, cell, number, 0, number) } else { covers(shape, child(cell, number)) } }
+        known = true
+        if last { inside = inside | (1u64 << number) }
+    }
+    inside
+}
+
+/// `covers` for the child `number` of a cell, that lies in the direction of the digit `direction` from the
+/// touched child `beside`. The corners between the two mostly tell.
+@inline
+fn covers_beside(shape: Shape, tiles: Tiles, cell: u64, number: u64, beside: u64, direction: u64) -> bool {
+    let tile = tiles.slots[slot_of(tiles, child(cell, beside))] - 1
+    let turns = tiles.all[tile].turns
+    if tiles.all[tile].inside == CORNERS_UNKNOWN || turns == TURNS_NONE { return covers(shape, child(cell, number)) }
+    let side: u64 = 0
+    while STEP_DIRECTIONS[6 * turns + side] != direction { side += 1 }
+    (tiles.all[tile].inside >> side) & 1 == 1
+}
+
+/// Whether a cell that no edge comes near has its centre in the shape, in any copy of the world.
+fn covers(shape: Shape, cell: u64) -> bool {
+    covers_point(shape, centre_unchecked(cell))
+}
+
+/// Whether a point on no edge is in the shape, in any copy of the world.
+fn covers_point(shape: Shape, point: Point) -> bool {
+    if point.y < shape.runs.low || point.y > shape.runs.high { return false }
+    for turn in -TURNS_MAX..=TURNS_MAX {
+        let there = Point { x: point.x + 360.0 * turn.to_f64(), y: point.y }
+        if there.x < shape.runs.west || there.x > shape.runs.east { continue }
+        if position(shape.rings, shape.runs, there, RING_NONE, RING_NONE).inside { return true }
+    }
+    false
+}
+
+@inline
+fn write_cell(cell: u64, mut cells: [u64], mut found: u64) {
+    if found < cells.len() { cells[found] = cell }
+    found += 1
+}
+
+/// Write every descendant of a cell at `resolution`, ascending.
+fn write_descendants(cell: u64, resolution: u64, mut cells: [u64], mut found: u64) {
+    let level = resolution_of(cell)
+    if level == resolution {
+        write_cell(cell, mut cells, mut found)
+        return
+    }
+    let pentagon = is_pentagon(cell)
+    let current = (cell & ~(15u64 << 52)) | (resolution << 52)
+    for below in level + 1..=resolution { current = with_digit(current, below, 0) }
+    // The last digit goes from 0 to 6 in one step, and the others count up.
+    let last = 3 * (RESOLUTION_MAX - resolution)
+    loop {
+        if pentagon && leading_digit(current) == 0 {
+            for number in 0..CHILDREN { if number != 1 { write_cell(current | (number << last), mut cells, mut found) } }
+        } else if !pentagon || leading_digit(current) != 1 {
+            if found + CHILDREN <= cells.len() {
+                for number in 0..CHILDREN { cells[found + number] = current + (number << last) }
+                found += CHILDREN
+            } else {
+                for number in 0..CHILDREN { write_cell(current + (number << last), mut cells, mut found) }
+            }
+        }
+        let at = resolution - 1
+        while at > level && digit(current, at) == 6 {
+            current = with_digit(current, at, 0)
+            at -= 1
+        }
+        if at <= level { return }
+        current += 1u64 << (3 * (RESOLUTION_MAX - at))
+    }
+}
+
+/// Tell which corners of the tiles are inside the shape. Along a tile's boundary that changes where an edge
+/// crosses it. The first corner has it from a tile next to it, and only where there is none from a search.
+fn settle_corners(shape: Shape, mut tiles: Tiles) {
+    // In a wider shape two copies of the world can overlap, and a corner is inside if it is in any.
+    if !(shape.runs.east - shape.runs.west < 360.0) { return }
+    for number in 0..tiles.all.len() {
+        if !tiles.all[number].plain || !tiles.all[number].touched || tiles.all[number].searched { continue }
+        let known: u64 = SIDE_NONE
+        for side in 0..6 {
+            let next = tiles.all[number].links[side]
+            if next != TILE_NONE && tiles.all[next].inside != CORNERS_UNKNOWN { known = side }
+        }
+        let inside = false
+        if known == SIDE_NONE {
+            known = 0
+            inside = covers_point(shape, Point { x: tiles.all[number].corners[0], y: tiles.all[number].corners[7] })
+        } else {
+            inside = (tiles.all[tiles.all[number].links[known]].inside >> ((known + 4) % 6)) & 1 == 1
+        }
+        let corners: u64 = 0
+        for step in 0..6 {
+            let corner = (known + step) % 6
+            if inside { corners = corners | (1u64 << corner) }
+            if (tiles.all[number].crossed >> corner) & 1 == 1 { inside = !inside }
+        }
+        // Edges form closed rings, so they leave a tile as often as they enter it.
+        assert inside == (((corners >> known) & 1) == 1)
+        tiles.all[number].inside = corners
+    }
+}
