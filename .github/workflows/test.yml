@@ -25,7 +25,7 @@ jobs:
       # Keep the version equal to the one in workspace.blood.
       - name: Install Blood
         env:
-          BLOOD_VERSION: 0.0.24
+          BLOOD_VERSION: 0.0.25
           GH_TOKEN: ${{ github.token }}
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
@@ -55,7 +55,7 @@ jobs:
           cp python/h3cover.py "dist/$name/python/"
           cp README.md LICENSE NOTICE "dist/$name/"
           # Blood's runtime is in the library, so its licences go along.
-          toolchain="$HOME/.blood/toolchains/v0.0.24"
+          toolchain="$HOME/.blood/toolchains/v0.0.25"
           cp "$toolchain/LICENSE" "$toolchain/THIRD-PARTY-NOTICES.md" "$toolchain/UNICODE-LICENSE.txt" "dist/$name/licenses/blood/"
           tar -czf "dist/$name.tar.gz" -C dist "$name"
       - if: startsWith(github.ref, 'refs/tags/v')

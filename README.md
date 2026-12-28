@@ -27,7 +27,7 @@ downloaded; `xattr -dr com.apple.quarantine <folder>` lets this one through.
 
 ## Build and test
 
-You need Blood 0.0.24 and, for the Python side, [uv](https://docs.astral.sh/uv/). The library itself has no
+You need Blood 0.0.25 and, for the Python side, [uv](https://docs.astral.sh/uv/). The library itself has no
 dependencies, not even the system's mathematics library.
 
 ```sh
